@@ -107,6 +107,12 @@ def main():
     shutil.copy2(BASE/'README.md', staging/'使用说明.md')
     shutil.copy2(BASE/'LICENSE', staging/'LICENSE')
     shutil.copytree(BASE/'docs', staging/'docs')
+    presets = BASE/'resources/preset_templates'
+    templates = None
+    if presets.exists():
+        shutil.copytree(presets, staging, dirs_exist_ok=True)
+        templates = output/f'{APP_NAME}-v{APP_VERSION}-templates.zip'
+        archive_folder(presets, templates)
     portable = output/f'{APP_NAME}-v{APP_VERSION}-win64.zip'
     archive_folder(staging, portable)
     # Source archive is an allowlist: never include personal profiles, logs or screenshots.
@@ -126,10 +132,12 @@ def main():
     except PermissionError:
         local = BASE/f'{APP_NAME}-v{APP_VERSION}-{datetime.now():%H%M%S}.exe'
         shutil.copy2(executable, local)
-    hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in (executable, portable, source)}
+    artifacts = [executable, portable, source]+([templates] if templates else [])
+    hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in artifacts}
     (output/'SHA256SUMS.txt').write_text('\n'.join(f'{digest}  {name}' for name, digest in hashes.items())+'\n', encoding='utf-8')
     (output/'release_manifest.json').write_text(json.dumps({
         'version': APP_VERSION, 'exe': str(local), 'portable_zip': str(portable), 'source_zip': str(source),
+        'templates_zip': str(templates) if templates else None,
         'self_test_ok': True, 'sha256': hashes}, ensure_ascii=False, indent=2), encoding='utf-8')
     print(json.dumps({'exe': str(local), 'zip': str(portable), 'source': str(source), 'size_mb': round(executable.stat().st_size/1024/1024, 1)}, ensure_ascii=False))
 

@@ -16,9 +16,8 @@ class RefreshRetryTests(unittest.TestCase):
         with patch.object(app, 'game_window', return_value=42), \
                 patch.object(app, 'capture', return_value=image), \
                 patch.object(app, 'shop_change', side_effect=[0, 0, 30]), \
-                patch.object(app, 'find', side_effect=[(.99, (0, 0)), (.5, (400, 950)),
-                    (.99, (0, 0)), (.99, (0, 0)), (.98, (400, 950)),
-                    (.99, (0, 0)), (.98, (400, 950))]), \
+                patch.object(app, 'find', side_effect=[(.5, (400, 950)), (.98, (400, 950)), (.98, (400, 950))]), \
+                patch.object(app, 'find_free', return_value=(.99, (1550, 630))), \
                 patch.object(self.helper, 'wait', return_value=True), \
                 patch.object(self.helper, 'refresh', return_value=True) as refresh, \
                 patch.object(self.helper, 'click', return_value=True) as buy:
@@ -31,7 +30,7 @@ class RefreshRetryTests(unittest.TestCase):
         before = Image.new('RGB', app.SIZE, 'black')
         after = Image.new('RGB', app.SIZE, 'white')
         with patch.object(app, 'capture', side_effect=[before, before, after]), \
-                patch.object(app, 'find', return_value=(.99, (0, 0))), \
+                patch.object(app, 'find_free', return_value=(.99, (0, 0))), \
                 patch.object(self.helper, 'wait', return_value=True), \
                 patch.object(self.helper, 'refresh', return_value=True) as retry:
             self.assertTrue(self.helper.verify_refresh(42, before, .85))
@@ -43,7 +42,7 @@ class RefreshRetryTests(unittest.TestCase):
         before = Image.new('RGB', app.SIZE, 'black')
         after = Image.new('RGB', app.SIZE, 'white')
         with patch.object(app, 'capture', side_effect=[before] * 4 + [after]), \
-                patch.object(app, 'find', return_value=(.99, (0, 0))), \
+                patch.object(app, 'find_free', return_value=(.99, (0, 0))), \
                 patch.object(self.helper, 'wait', return_value=True), \
                 patch.object(self.helper, 'refresh', return_value=True) as retry:
             self.assertTrue(self.helper.verify_refresh(42, before, .85))
@@ -63,22 +62,23 @@ class RefreshRetryTests(unittest.TestCase):
     def test_free_disappears_before_retry(self):
         before = Image.new('RGB', app.SIZE, 'black')
         with patch.object(app, 'capture', return_value=before), \
-                patch.object(app, 'find', return_value=(.5, (0, 0))), \
+                patch.object(app, 'find_free', return_value=(.5, (0, 0))), \
                 patch.object(self.helper, 'wait', return_value=True), \
                 patch.object(self.helper, 'refresh') as retry:
-            with self.assertRaisesRegex(RuntimeError, '未再次发送 D'):
+            with self.assertRaisesRegex(RuntimeError, '未发送 D'):
                 self.helper.verify_refresh(42, before, .85)
         retry.assert_not_called()
 
-    def test_retry_uses_configured_free_threshold(self):
+    def test_retry_uses_independent_free_threshold(self):
         before = Image.new('RGB', app.SIZE, 'black')
         with patch.object(app, 'capture', return_value=before), \
-                patch.object(app, 'find', return_value=(.96, (0, 0))), \
+                patch.object(app, 'find_free', return_value=(.926, (0, 0))), \
                 patch.object(self.helper, 'wait', return_value=True), \
                 patch.object(self.helper, 'refresh') as retry:
-            with self.assertRaisesRegex(RuntimeError, '低于0.97'):
-                self.helper.verify_refresh(42, before, .85, threshold=.97)
-        retry.assert_not_called()
+            with patch.object(Image.Image, 'save'):
+                with self.assertRaisesRegex(RuntimeError, '已尝试3次'):
+                    self.helper.verify_refresh(42, before, .85)
+        self.assertEqual(retry.call_count, 2)
 
     def test_stop_during_late_wait_prevents_retry(self):
         before = Image.new('RGB', app.SIZE, 'black')
@@ -97,7 +97,7 @@ class RefreshRetryTests(unittest.TestCase):
         before = Image.new('RGB', app.SIZE, 'black')
         self.win.GetForegroundWindow.return_value = 99
         with patch.object(app, 'capture', return_value=before), \
-                patch.object(app, 'find', return_value=(.99, (0, 0))), \
+                patch.object(app, 'find_free', return_value=(.99, (0, 0))), \
                 patch.object(self.helper, 'wait', return_value=True):
             with self.assertRaisesRegex(RuntimeError, '游戏不在前台'):
                 self.helper.verify_refresh(42, before, .85)
@@ -107,7 +107,8 @@ class RefreshRetryTests(unittest.TestCase):
         before = Image.new('RGB', app.SIZE, 'black')
         with patch.object(app, 'game_window', return_value=42), \
                 patch.object(app, 'capture', return_value=before), \
-                patch.object(app, 'find', side_effect=[(.99, (0, 0)), (.5, (400, 950)), (.99, (0, 0))]), \
+                patch.object(app, 'find', return_value=(.5, (400, 950))), \
+                patch.object(app, 'find_free', return_value=(.99, (0, 0))), \
                 patch.object(self.helper, 'wait', return_value=True), \
                 patch.object(self.helper, 'refresh', return_value=True) as refresh, \
                 patch.object(Image.Image, 'save'):

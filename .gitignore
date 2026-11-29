@@ -19,3 +19,4 @@ coin.png
 *.exe
 *.zip
 *.tmp
+!resources/preset_templates/**

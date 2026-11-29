@@ -9,12 +9,11 @@ from operator_targets import OperatorTarget
 
 
 def shop_empty():
-    return [(0.99, (0, 0)), (0.4, (400, 950))]
+    return [(0.4, (400, 950))]
 
 
 def shop_wuyou():
-    return [(0.99, (0, 0)), (0.98, (400, 950)),
-            (0.99, (0, 0)), (0.98, (400, 950))]
+    return [(0.98, (400, 950)), (0.98, (400, 950))]
 
 
 class ClosedLoopTests(unittest.TestCase):
@@ -29,6 +28,7 @@ class ClosedLoopTests(unittest.TestCase):
         self.h.active_targets = [OperatorTarget('legacy_wuyou', '乌有', 'wuyou.png',
                                                 template=np.zeros((20, 40), dtype=np.uint8))]
         self.h.say = Mock()
+        self.h.save_free_diagnostics = Mock()
         self.actions = []
         self.h.refresh = Mock(side_effect=lambda *_: self.actions.append('D') or True)
         self.h.verify_refresh = Mock(return_value=True)
@@ -48,10 +48,11 @@ class ClosedLoopTests(unittest.TestCase):
         self.errors = self.error_patch.start()
         self.addCleanup(self.error_patch.stop)
 
-    def run_loop(self, matches, limit=200, expect_error=False):
+    def run_loop(self, matches, limit=200, expect_error=False, free_score=.99):
         with patch.object(app, 'game_window', return_value=42), \
                 patch.object(app, 'capture'), \
-                patch.object(app, 'find', side_effect=matches):
+                patch.object(app, 'find', side_effect=matches), \
+                patch.object(app, 'find_free', return_value=(free_score, (1550, 630))):
             self.h.run(0.85, 0.93, limit)
         self.assertFalse(self.h.running.is_set())
         self.assertFalse(self.h.busy)
@@ -72,7 +73,7 @@ class ClosedLoopTests(unittest.TestCase):
         self.h.refresh.assert_not_called()
 
     def test_free_checked_again_before_next_cycle(self):
-        self.run_loop(shop_wuyou()+[(0.5, (0, 0))], expect_error=True)
+        self.run_loop(shop_wuyou()+shop_empty(), expect_error=True, free_score=.5)
         self.assertEqual(self.actions, ['buy', 'sell', 'coins'])
         self.assertIn('FREE', self.h.say.call_args.args[0])
 

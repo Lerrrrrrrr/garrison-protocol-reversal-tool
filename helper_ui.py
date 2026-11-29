@@ -212,8 +212,9 @@ class HelperUI:
         self.manage_button.pack(side='right')
         self.target_summary = self.label(summary, size=13, wraplength=330, justify='left', color=GOLD)
         self.target_summary.pack(anchor='w', padx=18, pady=(0, 12))
-        self.label(summary, '同店多个目标会逐张买卖，处理完再刷新。', 10, MUTED,
-                   wraplength=330, justify='left').pack(anchor='w', padx=18, pady=(0, 12))
+        self.funds_policy_label = self.label(summary, self.h.purchase_policy.caption, 10, GOLD,
+                                             wraplength=330, justify='left')
+        self.funds_policy_label.pack(anchor='w', padx=18, pady=(0, 12))
         self.balance_seen = self.label(summary, '余额尚未读取', 9, MUTED)
         self.balance_seen.pack(anchor='w', padx=18, pady=(0, 8))
         self.button(summary, '只读一次金币余额', self.h.start_balance_task, edit=True).pack(anchor='w', padx=18, pady=(0, 16))
@@ -297,7 +298,7 @@ class HelperUI:
             self.edit_controls.append(control)
         entries = tk.Frame(right, bg=PANEL)
         entries.pack(fill='x', padx=18, pady=12)
-        for col, (label, variable) in enumerate([('刷新等待 / 秒', self.h.delay), ('识别阈值', self.h.threshold), ('刷新总上限', self.h.limit)]):
+        for col, (label, variable) in enumerate([('刷新等待 / 秒', self.h.delay), ('干员识别阈值', self.h.threshold), ('刷新总上限', self.h.limit)]):
             entries.columnconfigure(col, weight=1)
             self.label(entries, label, 9, MUTED).grid(row=0, column=col, sticky='w', pady=(0, 7))
             field = tk.Entry(entries, textvariable=variable, bg=DEEP, fg=TEXT, insertbackground=GOLD,
@@ -404,4 +405,8 @@ class HelperUI:
         if error:
             caption += '\n当前未识别，请检查余额区域。'
         self.balance_seen.configure(text=caption)
+        policy = self.h.purchase_policy
+        self.funds_policy_label.configure(text=policy.caption, fg=GREEN if policy.mode == 'normal' else GOLD)
+        eligible = [t.name for t in self.h.target_library.enabled() if policy.allows(t)]
+        self.target_summary.configure(text='、'.join(eligible) if eligible else '当前资金状态下暂无可购买目标')
         self.root.after(200, self._tick)

@@ -14,6 +14,8 @@ from tkinter import messagebox
 from operator_targets import TargetLibrary
 from helper_ui import HelperUI
 from money_reader import MoneyReader, DEFAULT_MONEY_REGION
+from free_marker import find_free, FREE_REGION, FREE_THRESHOLD, FREE_CHECK_FRAMES
+from purchase_policy import PurchasePolicy
 
 try:
     import cv2
@@ -81,6 +83,9 @@ DEFAULT_SELL_POINT = (1275, 605)
 DEFAULT_COIN_TARGET = (745, 475)
 COIN_REGION = (210, 500, 1230, 625)
 COIN_THRESHOLD = 0.86
+COIN_SCAN_FRAMES = 5
+COIN_CONFIRM_FRAMES = 5
+COIN_ABSENT_FRAMES = 5
 SHOP_REGION = (165, 900, 1438, 1004)
 
 
@@ -235,7 +240,17 @@ def find_coin(image, template, region=COIN_REGION):
         th, tw = pattern.shape
         if th > crop.shape[0] or tw > crop.shape[1]:
             continue
-        _, score, _, point = cv2.minMaxLoc(cv2.matchTemplate(crop, pattern, cv2.TM_CCOEFF_NORMED))
+        full = cv2.matchTemplate(crop, pattern, cv2.TM_CCOEFF_NORMED)
+        # The coin's embossed center is steadier than its sparkling rim/halo.
+        mask = np.zeros((th, tw), np.uint8)
+        cv2.ellipse(mask, (tw//2, th//2), (round(tw*.39), round(th*.39)),
+                    0, 0, 360, 255, -1)
+        core = cv2.matchTemplate(crop, pattern, cv2.TM_CCOEFF_NORMED, mask=mask)
+        core = np.nan_to_num(core, nan=-1.0, posinf=-1.0, neginf=-1.0)
+        full = np.nan_to_num(full, nan=-1.0, posinf=-1.0, neginf=-1.0)
+        # Retain a whole-coin resemblance requirement for core-only matches.
+        scores = np.where(full >= .70, np.maximum(full, core), full)
+        _, score, _, point = cv2.minMaxLoc(scores)
         if np.isfinite(score) and score > best[0]:
             best = (score, (x1 + point[0] + tw/2, y1 + point[1] + th/2))
     return best
@@ -254,13 +269,14 @@ class Helper:
         self.active_handle = None
         self.previous = {}
         self.templates = {}
-        self.target_library = TargetLibrary(BASE)
+        self.target_library = TargetLibrary(BASE, preset_path=None if preview else resource_path('resources/preset_templates'))
         self.active_targets = []
         self.new_target_name = tk.StringVar()
         self.stats = {'cycles': 0, 'refreshes': 0, 'coins': 0}
         self.current_phase = 'idle'
         self.current_target_name = ''
         self.balance_reader = MoneyReader()
+        self.purchase_policy = PurchasePolicy()
         self.balance = None
         self.balance_start = None
         self.balance_seen = ''
@@ -293,7 +309,8 @@ class Helper:
         for name in ('wuyou', 'free', 'coin'):
             path = BASE / (name + '.png')
             if name in ('free', 'coin') and not path.exists():
-                path = resource_path(f'resources/{name}_default.png')
+                preset = resource_path(f'resources/preset_templates/{name}.png')
+                path = preset if preset.exists() else resource_path(f'resources/{name}_default.png')
             if path.exists():
                 self.templates[name] = cv2.imdecode(np.fromfile(path, dtype=np.uint8), 0)
         self.ui = HelperUI(self)
@@ -384,13 +401,19 @@ class Helper:
         return 'break'
 
     def find_operator(self, image, threshold):
+        if not self.active_targets:
+            raise RuntimeError('未选择目标干员，已停止。')
+        policy = self.get_purchase_policy()
         matches = []
         for target in self.active_targets:
+            if not policy.allows(target):
+                logger.info('资金保护跳过：name=%s balance=%s mode=%s', target.name, policy.balance, policy.mode)
+                continue
             score, point = find(image, target.template, SHOP_REGION)
             logger.info('目标识别：name=%s score=%.4f point=%s', target.name, score, point)
             matches.append((target, score, point))
         if not matches:
-            raise RuntimeError('未选择目标干员，已停止。')
+            return None, -1., None
         qualified = [match for match in matches if match[1] >= threshold]
         return min(qualified, key=lambda match: match[2][0]) if qualified else max(matches, key=lambda match: match[1])
 
@@ -514,7 +537,8 @@ class Helper:
                                            SHOP_REGION[1] <= y1 < y2 <= SHOP_REGION[3]):
                 messagebox.showerror('区域不符', '请框选商店卡片底部的干员姓名，不包含头像、职业图标。', parent=top)
                 return
-            if (name == 'wuyou' and y1 < 880) or (name == 'free' and (x1 < 1400 or not 580 < y1 < 700)):
+            if (name == 'wuyou' and y1 < 880) or (name == 'free' and not (
+                    FREE_REGION[0] <= x1 < x2 <= FREE_REGION[2] and FREE_REGION[1] <= y1 < y2 <= FREE_REGION[3])):
                 messagebox.showerror('区域不符', '请框选商店底部“乌有”姓名，或右侧刷新按钮上方的“FREE”。', parent=top)
                 return
             if name == 'coin' and not (COIN_REGION[0] <= x1 < x2 <= COIN_REGION[2] and
@@ -625,11 +649,9 @@ class Helper:
                 return
             handle = game_window()
             self.active_handle = handle
-            before = capture(handle)
-            score, _ = find(before, self.templates['free'], (1400, 580, 1680, 700))
-            logger.info('单次D测试：FREE=%.4f，窗口=%s，坐标=%s', score, handle, geometry(handle))
-            if score < 0.93:
-                raise RuntimeError(f'未发送 D：FREE 匹配度{score:.3f}，低于0.93。请重新框选 FREE。')
+            before = self.ensure_free(handle)
+            if before is None:
+                return
             if not self.refresh(handle) or not self.verify_refresh(handle, before, 1.2, save=True, max_attempts=1):
                 return
             self.say('D测试完成：已确认商店卡面变化，自动暂停，未购买。')
@@ -641,7 +663,38 @@ class Helper:
             self.active_handle = None
             self.busy = False
 
-    def verify_refresh(self, handle, before, delay, save=False, max_attempts=3, threshold=0.93):
+    def ensure_free(self, handle, image=None):
+        """Wait briefly for genuine FREE text; permission is never cached for later D presses."""
+        frame = capture(handle) if image is None else image
+        scores = []
+        for attempt in range(FREE_CHECK_FRAMES):
+            if not self.running.is_set():
+                return None
+            score, point = find_free(frame, self.templates.get('free'))
+            scores.append(float(score))
+            logger.info('FREE刷新前复核：frame=%s/%s score=%.4f threshold=%.2f point=%s',
+                        attempt+1, FREE_CHECK_FRAMES, score, FREE_THRESHOLD, point)
+            if score >= FREE_THRESHOLD:
+                return frame
+            if attempt == 0:
+                self.say('FREE 暂未识别，等待标记稳定后自动复核。')
+            if attempt+1 < FREE_CHECK_FRAMES:
+                if not self.wait(.15):
+                    return None
+                frame = capture(handle)
+        self.save_free_diagnostics(frame, scores)
+        raise RuntimeError(f'已连续复核{FREE_CHECK_FRAMES}帧，仍未确认 FREE（最高{max(scores):.3f}），'
+                           '已暂停，未发送 D。请检查免费次数或 FREE 文字区域，详见 diagnostics/latest_free.png。')
+
+    def save_free_diagnostics(self, frame, scores):
+        folder = BASE/'diagnostics'
+        folder.mkdir(exist_ok=True)
+        frame.crop(FREE_REGION).save(folder/'latest_free.png')
+        (folder/'latest_free.json').write_text(json.dumps({
+            'scores': scores, 'threshold': FREE_THRESHOLD, 'region': FREE_REGION,
+            'time': time.strftime('%Y-%m-%d %H:%M:%S')}, ensure_ascii=False, indent=2), encoding='utf-8')
+
+    def verify_refresh(self, handle, before, delay, save=False, max_attempts=3):
         # The caller has already sent the first D. Retries share the run's limit.
         self.refresh_attempts = 1
         for attempt in range(1, max_attempts + 1):
@@ -661,9 +714,15 @@ class Helper:
                 break
             if not self.running.is_set():
                 return False
-            free_score, _ = find(after, self.templates['free'], (1400, 580, 1680, 700))
-            if free_score < threshold:
-                raise RuntimeError(f'刷新重试前 FREE 匹配度{free_score:.3f}低于{threshold:.2f}，已暂停，未再次发送 D。')
+            checked = self.ensure_free(handle, after)
+            if checked is None:
+                return False
+            if checked is not after:
+                # A delayed refresh may finish while waiting for the label.
+                after = checked
+                change = shop_change(before, after)
+                if change >= 8:
+                    break
             self.say(f'商店暂未变化，正在重试 D 刷新（第{attempt+1}/{max_attempts}次）。')
             self.refresh_attempts += 1
             if not self.refresh(handle):
@@ -841,11 +900,17 @@ class Helper:
         count = 0
         first = None
         while self.running.is_set():
-            before = capture(handle)
-            self.read_balance(before)
-            if first is None:
-                first = before
-            score, point = find_coin(before, template)
+            # One dark/glint frame is not evidence that the ground is empty.
+            for frame in range(COIN_SCAN_FRAMES):
+                if frame and not self.wait(.12):
+                    return None
+                before = capture(handle)
+                self.read_balance(before)
+                if first is None:
+                    first = before
+                score, point = find_coin(before, template)
+                if point is not None and score >= COIN_THRESHOLD:
+                    break
             logger.info('金币识别：score=%.4f point=%s target=%s', score, point, self.coin_target)
             if point is None or score < COIN_THRESHOLD:
                 if count:
@@ -853,33 +918,45 @@ class Helper:
                 return count
             if count >= 20:
                 raise RuntimeError('本轮已收取20处金币，达到上限，自动暂停。')
-            if not self.wait(0.15):
-                return None
-            confirm = capture(handle)
             cx, cy = map(round, point)
             local = (max(0, cx-40), max(0, cy-40), min(SIZE[0], cx+40), min(SIZE[1], cy+40))
-            again, stable_point = find_coin(confirm, template, local)
-            if again < COIN_THRESHOLD or stable_point is None or max(
-                    abs(point[0]-stable_point[0]), abs(point[1]-stable_point[1])) > 12:
-                raise RuntimeError('金币位置仍在变化，未拖拽，已暂停。')
+            for frame in range(COIN_CONFIRM_FRAMES):
+                if not self.wait(.12):
+                    return None
+                confirm = capture(handle)
+                again, stable_point = find_coin(confirm, template, local)
+                logger.info('金币多帧复核：frame=%s score=%.4f point=%s', frame+1, again, stable_point)
+                if again >= COIN_THRESHOLD and stable_point is not None and max(
+                        abs(point[0]-stable_point[0]), abs(point[1]-stable_point[1])) <= 12:
+                    break
+            else:
+                self.save_coin_diagnostics(before, confirm, failed=True)
+                raise RuntimeError('金币位置仍在变化或持续闪烁，5帧内未能复核同一位置，未拖拽，已暂停。')
             if not self.drag(handle, stable_point, self.coin_target):
                 return None
             if not self.wait(0.6):
                 return None
-            after = capture(handle)
             px, py = map(round, stable_point)
             region = (max(0, px-35), max(0, py-35), min(SIZE[0], px+35), min(SIZE[1], py+35))
-            remaining, _ = find_coin(after, template, region)
-            if remaining >= 0.8:
-                if not self.wait(0.5):
+            absent = present = 0
+            for frame in range(8):
+                if frame and not self.wait(.14):
                     return None
                 after = capture(handle)
                 remaining, _ = find_coin(after, template, region)
-            logger.info('金币拖拽后检查：原位置剩余匹配=%.4f', remaining)
+                if remaining >= .8:
+                    present += 1
+                    absent = 0
+                else:
+                    absent += 1
+                logger.info('金币拖拽后多帧检查：frame=%s score=%.4f 连续未见=%s 仍在=%s',
+                            frame+1, remaining, absent, present)
+                if absent >= COIN_ABSENT_FRAMES or present >= 2:
+                    break
             self.read_balance(after, force=True)
-            if remaining >= 0.8:
+            if absent < COIN_ABSENT_FRAMES:
                 self.save_coin_diagnostics(before, after, failed=True)
-                raise RuntimeError('拖拽后金币仍在原位，已暂停，未重复拖拽。请检查④设置的目标干员位置。')
+                raise RuntimeError('拖拽后多帧检查未确认金币消失，已暂停，未重复拖拽。请检查金币拖入的目标干员位置。')
             count += 1
             self.say(f'已确认{count}处金币图标消失，继续查找地面金币。')
         return None
@@ -892,9 +969,22 @@ class Helper:
         before.save(folder / (stamp + '_before.png'))
         after.save(folder / (stamp + '_after.png'))
 
+    def get_purchase_policy(self):
+        if not hasattr(self, 'purchase_policy'):
+            self.purchase_policy = PurchasePolicy()
+        return self.purchase_policy
+
+    def update_purchase_policy(self, value, confidence=0.):
+        policy = self.get_purchase_policy()
+        previous = policy.mode
+        policy.observe(value, confidence)
+        if policy.mode != previous:
+            self.say('资金策略：'+policy.caption.replace('\n', '；'))
+
     def read_balance(self, image, force=False):
-        # Balance is display-only. An OCR failure must not change game actions.
+        # Failed OCR keeps the displayed amount but cannot authorize other purchases.
         if not hasattr(self, 'balance_reader'):
+            self.get_purchase_policy().observe(None)
             return None
         now = time.monotonic()
         if not force and now-self.last_balance_read < 0.8:
@@ -904,18 +994,21 @@ class Helper:
             value, confidence = self.balance_reader.read(image, self.money_region)
             if value is None:
                 self.balance_error = '未识别到完整数字，请重新框选余额区域。'
+                self.update_purchase_policy(None)
                 return None
             self.balance = value
             if self.balance_start is None:
                 self.balance_start = value
             self.balance_seen = time.strftime('%H:%M:%S')
             self.balance_error = ''
+            self.update_purchase_policy(value, confidence)
             logger.info('金币余额：value=%s confidence=%.4f delta=%+d', value, confidence, value-self.balance_start)
             return value
         except Exception as error:
             if self.balance_error != str(error):
                 logger.warning('金币余额识别不可用：%s', error)
             self.balance_error = str(error)
+            self.update_purchase_policy(None)
             return None
 
     def start_balance_task(self):
@@ -1044,19 +1137,12 @@ class Helper:
                 self.current_phase = 'search'
                 image = capture(handle)
                 self.read_balance(image)
-                free_score, _ = find(image, self.templates['free'], (1400, 580, 1680, 700))
-                logger.info('识别：FREE=%.4f，阈值=%.3f', free_score, threshold)
-                if free_score < threshold:
-                    raise RuntimeError(f'已暂停：FREE 匹配度{free_score:.3f}低于{threshold:.2f}，未发送 D。请检查或重新框选 FREE。')
                 target, score, point = self.find_operator(image, threshold)
                 if score >= threshold:
                     self.current_target_name = target.name
                     if not self.wait(0.18):
                         return
                     confirm = capture(handle)
-                    free_again, _ = find(confirm, self.templates['free'], (1400, 580, 1680, 700))
-                    if free_again < threshold:
-                        raise RuntimeError('已暂停：未识别到 FREE 标记，未点击。')
                     th, tw = target.template.shape
                     local = (max(SHOP_REGION[0], round(point[0]-tw/2-8)),
                              max(SHOP_REGION[1], round(point[1]-th/2-8)),
@@ -1065,6 +1151,12 @@ class Helper:
                     again, point2 = find(confirm, target.template, local)
                     if again < threshold or max(abs(point[0] - point2[0]), abs(point[1] - point2[1])) > 8:
                         raise RuntimeError(f'已暂停：{target.name}卡片仍在变化，未点击。')
+                    if not target.is_wuyou:
+                        # Refresh the amount from this exact confirmation frame, before clicking.
+                        amount = self.read_balance(confirm, force=True)
+                        if amount is None or not self.get_purchase_policy().allows(target):
+                            self.say(f'资金保护：本次跳过{target.name}，继续检索乌有或免费刷新。')
+                            continue
                     self.current_phase = 'buy'
                     if not self.click(handle, (point2[0], point2[1] - 105), count=2):
                         return
@@ -1095,13 +1187,22 @@ class Helper:
                 if refreshes >= limit:
                     self.say(f'达到本轮上限：已刷新{refreshes}次，自动停止。')
                     return
+                checked = self.ensure_free(handle, image)
+                if checked is None:
+                    return
+                if checked is not image:
+                    # Recovered FREE must not hide a target that appeared during the wait.
+                    _, new_score, _ = self.find_operator(checked, threshold)
+                    if new_score >= threshold:
+                        continue
+                image = checked
                 if not self.refresh(handle):
                     return
                 self.current_phase = 'refresh'
                 self.refresh_attempts = 1
                 try:
                     verified = self.verify_refresh(handle, image, delay,
-                                                   max_attempts=min(3, limit-refreshes), threshold=threshold)
+                                                   max_attempts=min(3, limit-refreshes))
                 finally:
                     refreshes += self.refresh_attempts
                     self.stats = {'cycles': cycles, 'refreshes': refreshes, 'coins': collected}

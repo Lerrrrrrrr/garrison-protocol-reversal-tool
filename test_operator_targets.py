@@ -108,6 +108,11 @@ class MultipleOperatorFlowTests(unittest.TestCase):
         h.click = Mock(side_effect=lambda handle, point, **kwargs: actions.append(('buy', point)) or True)
         h.sell_after_purchase = Mock(side_effect=lambda *_a, **kwargs: actions.append(('sell', kwargs['operator_name'])) or True)
         h.collect_coins = Mock(side_effect=lambda *_: actions.append(('coins', 0)) or 0)
+        h.balance_reader = Mock(read=Mock(return_value=(100, .99)))
+        h.money_region = (0, 0, 1, 1)
+        h.last_balance_read = 0.
+        h.balance_start = None
+        h.balance_error = ''
 
         def refresh(*_):
             actions.append(('D',))
@@ -136,6 +141,7 @@ class MultipleOperatorFlowTests(unittest.TestCase):
         with patch.object(app, 'game_window', return_value=42), \
                 patch.object(app, 'capture', side_effect=frames), \
                 patch.object(app, 'find', side_effect=match), \
+                patch.object(app, 'find_free', return_value=(.99, (1550, 630))), \
                 patch.object(app.logger, 'exception') as error:
             h.run(.85, .93, 200)
         error.assert_not_called()
@@ -153,6 +159,7 @@ class MultipleOperatorFlowTests(unittest.TestCase):
         image.paste(Image.fromarray(b).convert('RGB'), (790, 930))
         h = app.Helper.__new__(app.Helper)
         h.active_targets = [OperatorTarget('b', '乙', 'b', template=b), OperatorTarget('a', '甲', 'a', template=a)]
+        h.get_purchase_policy().observe(100, .99)
         target, score, point = h.find_operator(image, .93)
         self.assertEqual(target.name, '甲')
         self.assertGreater(score, .99)

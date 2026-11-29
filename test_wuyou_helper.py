@@ -62,11 +62,16 @@ class HelperTests(unittest.TestCase):
         self.helper.root = Mock()
         self.helper.status = Mock()
         self.helper.say = Mock()
+        self.helper.save_free_diagnostics = Mock()
 
     def run_shop(self, matches, limit=2, wait=None):
+        operators = [m for m in matches if m[1][1] >= 900] or [(.4, (400, 950))]
+        frees = [m for m in matches if m[1][1] < 900] or [(.99, (0, 0))]
+        free_samples = iter(frees)
         with patch.object(app, 'game_window', return_value=42), \
                 patch.object(app, 'capture'), \
-                patch.object(app, 'find', side_effect=matches), \
+                patch.object(app, 'find', side_effect=operators), \
+                patch.object(app, 'find_free', side_effect=lambda *_: next(free_samples, frees[-1])), \
                 patch.object(self.helper, 'wait', side_effect=wait, return_value=True), \
                 patch.object(self.helper, 'click', return_value=True) as buy, \
                 patch.object(self.helper, 'verify_refresh', return_value=True), \
@@ -218,10 +223,10 @@ class HelperTests(unittest.TestCase):
         refresh.assert_not_called()
         self.assertIn('FREE', self.helper.say.call_args.args[0])
 
-    def test_free_disappears_before_purchase(self):
+    def test_free_missing_does_not_block_purchase(self):
         buy, refresh = self.run_shop([(0.99, (0, 0)), (0.98, (400, 950)),
-                                      (0.5, (0, 0))])
-        buy.assert_not_called()
+                                      (0.5, (0, 0)), (0.98, (400, 950))])
+        buy.assert_called_once()
         refresh.assert_not_called()
 
     def test_unstable_card_means_no_purchase(self):
@@ -306,8 +311,8 @@ class HelperTests(unittest.TestCase):
         image = Image.new('RGB', app.SIZE, 'gray')
         with patch.object(app, 'game_window', return_value=42), \
                 patch.object(app, 'capture', return_value=image), \
-                patch.object(app, 'find', side_effect=[(0.99, (0, 0)), (0.5, (400, 950)),
-                                                      (0.99, (0, 0)), (0.99, (0, 0))]), \
+                patch.object(app, 'find', return_value=(0.5, (400, 950))), \
+                patch.object(app, 'find_free', return_value=(.99, (0, 0))), \
                 patch.object(self.helper, 'wait', return_value=True), \
                 patch.object(self.helper, 'refresh', return_value=True) as refresh, \
                 patch.object(Image.Image, 'save'):

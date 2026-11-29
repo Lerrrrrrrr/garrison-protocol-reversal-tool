@@ -16,9 +16,13 @@ class OperatorTarget:
     enabled: bool = True
     template: object = field(default=None, repr=False)
 
+    @property
+    def is_wuyou(self):
+        return self.key == 'legacy_wuyou' or self.name.strip() in ('乌有', '烏有')
+
 
 class TargetLibrary:
-    def __init__(self, base):
+    def __init__(self, base, preset_path=None):
         self.base = Path(base)
         self.path = self.base / 'operator_targets.json'
         self.targets = []
@@ -26,6 +30,12 @@ class TargetLibrary:
         if not self.path.exists():
             if (self.base / 'wuyou.png').exists():
                 self.targets = [OperatorTarget('legacy_wuyou', '乌有', 'wuyou.png')]
+            elif preset_path is not None:
+                try:
+                    self._install_presets(preset_path)
+                except (OSError, ValueError, cv2.error) as error:
+                    self.targets = []
+                    self.load_error = f'预置模板载入失败：{error}'
         else:
             try:
                 data = json.loads(self.path.read_text(encoding='utf-8'))
@@ -61,6 +71,21 @@ class TargetLibrary:
                     target.template = None
             except (OSError, ValueError, cv2.error):
                 target.template = None
+
+    def _install_presets(self, folder):
+        folder = Path(folder)
+        if not (folder/'operator_targets.json').exists():
+            return
+        starter = TargetLibrary(folder)
+        if starter.load_error or not starter.targets or any(t.template is None for t in starter.targets):
+            raise ValueError(starter.load_error or '预置模板不完整')
+        prepared = []
+        for target in starter.targets:
+            filename = self._write_template(target.template)
+            prepared.append(OperatorTarget(target.key, target.name, filename,
+                                           target.enabled, target.template.copy()))
+        self.targets = prepared
+        self.save()
 
     def save(self):
         data = {'version': 1, 'targets': [

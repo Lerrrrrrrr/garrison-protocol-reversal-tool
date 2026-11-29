@@ -29,6 +29,7 @@ class MoneyReaderTests(unittest.TestCase):
 
     def test_failed_read_keeps_last_confirmed_balance_and_baseline(self):
         h = app.Helper.__new__(app.Helper)
+        h.say = Mock()
         h.balance_reader = Mock(read=Mock(side_effect=[(74, .99), (80, .99), (None, .3)]))
         h.money_region = self.region
         h.balance_start = None

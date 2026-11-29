@@ -129,8 +129,8 @@ class CoinTests(unittest.TestCase):
 
     def test_two_coins_are_dragged_and_confirmed_individually(self):
         a, b = (1050, 565), (1156, 565)
-        matches = [(0.99, a), (0.98, a), (0.2, a),
-                   (0.93, b), (0.92, b), (0.2, b), (0.3, (500, 565))]
+        matches = [(0.99, a), (0.98, a)]+[(0.2, a)]*5+[
+                   (0.93, b), (0.92, b)]+[(0.2, b)]*5+[(0.3, (500, 565))]*5
         with patch.object(app, 'capture'), \
                 patch.object(app, 'find_coin', side_effect=matches), \
                 patch.object(self.h, 'wait', return_value=True), \
@@ -152,17 +152,86 @@ class CoinTests(unittest.TestCase):
     def test_no_coin_no_drag(self):
         with patch.object(app, 'capture'), \
                 patch.object(app, 'find_coin', return_value=(0.3, (500, 565))), \
+                patch.object(self.h, 'wait', return_value=True), \
                 patch.object(self.h, 'drag') as drag:
             self.assertEqual(self.h.collect_coins(42), 0)
         drag.assert_not_called()
 
     def test_unstable_coin_no_drag(self):
         with patch.object(app, 'capture'), \
-                patch.object(app, 'find_coin', side_effect=[(0.99, (1050, 565)), (0.6, (1050, 565))]), \
+                patch.object(app, 'find_coin', side_effect=[(0.99, (1050, 565))]+[(0.6, (1050, 565))]*5), \
                 patch.object(self.h, 'wait', return_value=True), \
                 patch.object(self.h, 'drag') as drag:
             with self.assertRaisesRegex(RuntimeError, '仍在变化'):
                 self.h.collect_coins(42)
+        drag.assert_not_called()
+
+    def test_one_dark_confirmation_frame_does_not_stop_collection(self):
+        point = (1050, 565)
+        matches = [(0.99, point), (0.4, point), (0.99, point)]+[(0.2, point)]*10
+        with patch.object(app, 'capture'), \
+                patch.object(app, 'find_coin', side_effect=matches), \
+                patch.object(self.h, 'wait', return_value=True), \
+                patch.object(self.h, 'drag', return_value=True) as drag:
+            self.assertEqual(self.h.collect_coins(42), 1)
+        drag.assert_called_once_with(42, point, app.DEFAULT_COIN_TARGET)
+
+    def test_first_frame_miss_is_resampled_before_reporting_empty(self):
+        point = (1050, 565)
+        matches = [(0.4, None), (0.99, point), (0.99, point)]+[(0.2, point)]*10
+        with patch.object(app, 'capture'), \
+                patch.object(app, 'find_coin', side_effect=matches), \
+                patch.object(self.h, 'wait', return_value=True), \
+                patch.object(self.h, 'drag', return_value=True) as drag:
+            self.assertEqual(self.h.collect_coins(42), 1)
+        drag.assert_called_once()
+
+    def test_flashing_coin_after_drag_is_not_counted_as_collected(self):
+        point = (1050, 565)
+        matches = [(0.99, point), (0.99, point), (0.2, point),
+                   (0.99, point), (0.2, point), (0.99, point)]
+        with patch.object(app, 'capture'), \
+                patch.object(app, 'find_coin', side_effect=matches), \
+                patch.object(self.h, 'wait', return_value=True), \
+                patch.object(self.h, 'drag', return_value=True) as drag:
+            with self.assertRaisesRegex(RuntimeError, '未确认金币消失'):
+                self.h.collect_coins(42)
+        drag.assert_called_once()
+
+    def test_one_lingering_frame_then_sustained_absence_is_accepted(self):
+        point = (1050, 565)
+        matches = [(0.99, point), (0.99, point), (0.99, point)]+[(0.2, point)]*10
+        with patch.object(app, 'capture'), \
+                patch.object(app, 'find_coin', side_effect=matches), \
+                patch.object(self.h, 'wait', return_value=True), \
+                patch.object(self.h, 'drag', return_value=True) as drag:
+            self.assertEqual(self.h.collect_coins(42), 1)
+        drag.assert_called_once()
+
+    def test_confirmation_never_switches_to_a_different_position(self):
+        point, other = (1050, 565), (1080, 565)
+        with patch.object(app, 'capture'), \
+                patch.object(app, 'find_coin', side_effect=[(.99, point)]+[(.99, other)]*5), \
+                patch.object(self.h, 'wait', return_value=True), \
+                patch.object(self.h, 'drag') as drag:
+            with self.assertRaisesRegex(RuntimeError, '未能复核同一位置'):
+                self.h.collect_coins(42)
+        drag.assert_not_called()
+
+    def test_stop_during_flicker_confirmation_does_not_drag(self):
+        with patch.object(app, 'capture'), \
+                patch.object(app, 'find_coin', return_value=(.99, (1050, 565))), \
+                patch.object(self.h, 'wait', return_value=False), \
+                patch.object(self.h, 'drag') as drag:
+            self.assertIsNone(self.h.collect_coins(42))
+        drag.assert_not_called()
+
+    def test_stop_during_empty_ground_resampling_returns_without_drag(self):
+        with patch.object(app, 'capture'), \
+                patch.object(app, 'find_coin', return_value=(.2, None)), \
+                patch.object(self.h, 'wait', return_value=False), \
+                patch.object(self.h, 'drag') as drag:
+            self.assertIsNone(self.h.collect_coins(42))
         drag.assert_not_called()
 
     def test_standalone_task_pauses_and_clears_active_window(self):
@@ -176,11 +245,50 @@ class CoinTests(unittest.TestCase):
 
 
 class RealGameCoinRecognitionTests(unittest.TestCase):
+    def test_four_coins_with_different_real_highlights(self):
+        base = Path(__file__).parent
+        template = cv2.imdecode(np.fromfile(base/'resources/coin_default.png', dtype=np.uint8), 0)
+        image = Image.open(base/'tests/fixtures/coins_flicker.png').convert('RGB')
+        for x1, x2 in [(37, 110), (143, 217), (246, 324), (355, 436)]:
+            with self.subTest(tile=x1):
+                tile = image.crop((x1, 34, x2, 111))
+                score, point = app.find_coin(tile, template, (0, 0, tile.width, tile.height))
+                self.assertGreaterEqual(score, app.COIN_THRESHOLD)
+                self.assertLess(abs(point[0]-(x2-x1)/2), 6)
+                self.assertLess(abs(point[1]-40), 4)
+
+    def test_outer_glow_can_change_without_losing_the_coin(self):
+        base = Path(__file__).parent
+        template = cv2.imdecode(np.fromfile(base/'resources/coin_default.png', dtype=np.uint8), 0)
+        h, w = template.shape
+        yy, xx = np.indices(template.shape)
+        center = ((xx-w//2)/(w*.39))**2+((yy-h//2)/(h*.39))**2 <= 1
+        illuminated = template.astype(np.float32)
+        illuminated[~center] = np.clip(illuminated[~center]+50, 0, 255)
+        scene = np.full((90, 90), 120, np.uint8)
+        scene[20:20+h, 20:20+w] = illuminated
+        ordinary_score = float(cv2.matchTemplate(scene, template, cv2.TM_CCOEFF_NORMED).max())
+        self.assertLess(ordinary_score, app.COIN_THRESHOLD)
+        score, point = app.find_coin(Image.fromarray(scene).convert('RGB'), template, (0, 0, 90, 90))
+        self.assertGreaterEqual(score, app.COIN_THRESHOLD)
+        self.assertLess(abs(point[0]-(20+w/2)), 2)
+        self.assertLess(abs(point[1]-(20+h/2)), 2)
+
+    def test_empty_ground_with_sparkles_is_not_a_coin(self):
+        base = Path(__file__).parent
+        template = cv2.imdecode(np.fromfile(base/'resources/coin_default.png', dtype=np.uint8), 0)
+        scene = np.asarray(Image.open(base/'tests/fixtures/coins_absent.png').convert('RGB')).copy()
+        for x, y in [(100, 45), (305, 65), (550, 40), (850, 60)]:
+            cv2.line(scene, (x-6, y), (x+6, y), (255, 235, 170), 2)
+            cv2.line(scene, (x, y-6), (x, y+6), (255, 235, 170), 2)
+        score, _ = app.find_coin(Image.fromarray(scene), template, (0, 0, scene.shape[1], scene.shape[0]))
+        # Empty ground must also remain below the stricter post-drag presence cutoff.
+        self.assertLess(score, .8)
+
     def test_real_game_coins_detected_and_empty_ground_rejected(self):
         base = Path(__file__).parent
-        path = base/'coin.png'
-        if not path.exists():
-            path = base/'resources/coin_default.png'
+        # Use the committed reference, independent of the user's calibration.
+        path = base/'resources/coin_default.png'
         template = cv2.imdecode(np.fromfile(path, dtype=np.uint8), 0)
         for filename, expected in [('coins_present.png', True), ('coins_absent.png', False)]:
             crop = Image.open(base/'tests/fixtures'/filename).convert('RGB')

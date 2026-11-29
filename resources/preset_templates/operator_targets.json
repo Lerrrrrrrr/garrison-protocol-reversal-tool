@@ -1,0 +1,65 @@
+{
+  "version": 1,
+  "targets": [
+    {
+      "id": "preset_wuyou",
+      "name": "乌有",
+      "template": "operator_templates/wuyou.png",
+      "enabled": true
+    },
+    {
+      "id": "preset_qiubai",
+      "name": "仇白",
+      "template": "operator_templates/qiubai.png",
+      "enabled": false
+    },
+    {
+      "id": "preset_bison",
+      "name": "拜松",
+      "template": "operator_templates/bison.png",
+      "enabled": false
+    },
+    {
+      "id": "preset_shu",
+      "name": "黍",
+      "template": "operator_templates/shu.png",
+      "enabled": false
+    },
+    {
+      "id": "preset_varkaris",
+      "name": "摆渡人",
+      "template": "operator_templates/varkaris.png",
+      "enabled": false
+    },
+    {
+      "id": "preset_tinman",
+      "name": "锡人",
+      "template": "operator_templates/tinman.png",
+      "enabled": false
+    },
+    {
+      "id": "preset_utage",
+      "name": "宴",
+      "template": "operator_templates/utage.png",
+      "enabled": false
+    },
+    {
+      "id": "preset_snowhunter",
+      "name": "雪猎",
+      "template": "operator_templates/snowhunter.png",
+      "enabled": false
+    },
+    {
+      "id": "preset_graythroat",
+      "name": "灰喉",
+      "template": "operator_templates/graythroat.png",
+      "enabled": false
+    },
+    {
+      "id": "preset_lappland",
+      "name": "拉普兰德",
+      "template": "operator_templates/lappland.png",
+      "enabled": false
+    }
+  ]
+}
