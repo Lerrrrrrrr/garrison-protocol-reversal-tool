@@ -1,0 +1,407 @@
+"""A native, resizable desktop interface. Game actions remain in the controller."""
+import time
+import tkinter as tk
+from tkinter import ttk
+from PIL import Image, ImageTk
+
+from app_paths import APP_NAME, APP_VERSION
+
+BG = '#101821'
+PANEL = '#18232B'
+DEEP = '#121C24'
+LINE = '#2A3841'
+TEXT = '#E7E9DF'
+MUTED = '#93A0A2'
+GOLD = '#E7B45A'
+GREEN = '#60BFA7'
+RED = '#E58A87'
+FONT = 'Microsoft YaHei UI'
+NUMBER = 'Bahnschrift'
+
+
+class HelperUI:
+    def __init__(self, helper):
+        self.h = helper
+        self.root = helper.root
+        self.root.configure(bg=BG)
+        width = min(1180, self.root.winfo_screenwidth()-80)
+        height = min(850, self.root.winfo_screenheight()-100)
+        self.root.geometry(f'{width}x{height}')
+        self.root.minsize(min(1000, width), min(730, height))
+        self.edit_controls = []
+        self._last_state = None
+        self._style()
+        self._header()
+        self._footer()
+        self.tabbar = tk.Frame(self.root, bg=BG)
+        self.tabbar.pack(fill='x', padx=28, pady=(0, 14))
+        self.notebook = ttk.Notebook(self.root, style='App.TNotebook')
+        self.notebook.pack(fill='both', expand=True, padx=28, pady=(0, 18))
+        self.dashboard = tk.Frame(self.notebook, bg=BG)
+        self.targets_page = tk.Frame(self.notebook, bg=BG)
+        self.settings_page = tk.Frame(self.notebook, bg=BG)
+        self.notebook.add(self.dashboard, text='运行面板')
+        self.notebook.add(self.targets_page, text='目标干员')
+        self.notebook.add(self.settings_page, text='点位与设置')
+        self.navigation = []
+        for title, page in [('运行面板', self.dashboard), ('目标干员', self.targets_page), ('点位与设置', self.settings_page)]:
+            slot = tk.Frame(self.tabbar, bg=BG)
+            slot.pack(side='left', padx=(0, 28))
+            button = tk.Button(slot, text=title, command=lambda p=page: self.notebook.select(p),
+                               bg=BG, fg=MUTED, activebackground=BG, activeforeground=TEXT,
+                               font=(FONT, 11), relief='flat', bd=0, pady=8, cursor='hand2',
+                               highlightthickness=0)
+            button.pack()
+            rule = tk.Frame(slot, height=2, bg=BG)
+            rule.pack(fill='x')
+            self.navigation.append((page, button, rule))
+        self.notebook.bind('<<NotebookTabChanged>>', self._paint_navigation)
+        self._dashboard()
+        self._targets()
+        self._settings()
+        self.refresh_targets()
+        self._paint_navigation()
+        self.append_log('界面预览，不会向游戏发送输入。' if helper.preview else '已就绪。确认目标与点位后，按 F8 开始。')
+        self._tick()
+
+    def _style(self):
+        style = ttk.Style(self.root)
+        style.theme_use('clam')
+        style.configure('App.TNotebook', background=BG, borderwidth=0, bordercolor=BG,
+                        lightcolor=BG, darkcolor=BG, tabmargins=(0, 0, 0, 0))
+        style.configure('App.TNotebook.Tab', background=BG, foreground=MUTED,
+                        padding=(22, 12), font=(FONT, 11), borderwidth=0,
+                        bordercolor=BG, lightcolor=BG, darkcolor=BG, focuscolor=PANEL)
+        style.map('App.TNotebook.Tab', background=[('selected', PANEL)], foreground=[('selected', TEXT)])
+        style.layout('App.TNotebook.Tab', [])
+        style.configure('Targets.Treeview', background=PANEL, fieldbackground=PANEL, foreground=TEXT,
+                        bordercolor=LINE, borderwidth=0, rowheight=38, font=(FONT, 11))
+        style.configure('Targets.Treeview.Heading', background=DEEP, foreground=MUTED,
+                        font=(FONT, 10), padding=(10, 12), relief='flat')
+        style.map('Targets.Treeview', background=[('selected', '#29433D')], foreground=[('selected', TEXT)])
+        style.configure('App.Vertical.TScrollbar', background=LINE, troughcolor=PANEL,
+                        bordercolor=PANEL, arrowcolor=MUTED)
+        style.configure('App.TCombobox', fieldbackground=DEEP, background=LINE, foreground=TEXT,
+                        arrowcolor=MUTED, padding=7, bordercolor=LINE)
+        style.map('App.TCombobox', fieldbackground=[('readonly', DEEP)], foreground=[('readonly', TEXT)])
+
+    def label(self, parent, text='', size=11, color=TEXT, bold=False, bg=None, **kwargs):
+        return tk.Label(parent, text=text, bg=bg or parent.cget('bg'), fg=color,
+                        font=(FONT, size, 'bold' if bold else 'normal'), **kwargs)
+
+    def button(self, parent, text, command, primary=False, danger=False, edit=False):
+        color = GOLD if primary else PANEL
+        foreground = BG if primary else RED if danger else TEXT
+        button = tk.Button(parent, text=text, command=command, bg=color, fg=foreground,
+                           activebackground='#F0C579' if primary else LINE,
+                           activeforeground=BG if primary else TEXT, relief='flat', bd=0,
+                           font=(FONT, 11, 'bold' if primary else 'normal'),
+                           padx=18, pady=10, cursor='hand2', disabledforeground='#617177',
+                           highlightthickness=1, highlightbackground=LINE, highlightcolor=GOLD)
+        if edit:
+            self.edit_controls.append(button)
+        return button
+
+    def panel(self, parent):
+        return tk.Frame(parent, bg=PANEL, highlightbackground=LINE, highlightthickness=1)
+
+    def _header(self):
+        header = tk.Frame(self.root, bg=BG)
+        header.pack(fill='x', padx=28, pady=(24, 18))
+        mark = tk.Canvas(header, width=58, height=58, bg=BG, highlightthickness=0)
+        mark.pack(side='left', padx=(0, 16))
+        mark.create_polygon(10, 2, 56, 2, 56, 46, 46, 56, 2, 56, 2, 12,
+                            fill=PANEL, outline=GOLD, width=2)
+        mark.create_line(2, 12, 15, 12, 15, 2, fill=GOLD, width=2)
+        mark.create_text(29, 30, text='卫', fill=GOLD, font=(FONT, 24, 'bold'))
+        brand = tk.Frame(header, bg=BG)
+        brand.pack(side='left')
+        self.label(brand, APP_NAME, 23, bold=True).pack(anchor='w')
+        self.label(brand, '多目标识别 / 自动买卖 / 拖拽收取', 10, MUTED).pack(anchor='w', pady=(3, 0))
+        right = tk.Frame(header, bg=BG)
+        right.pack(side='right')
+        self.state_label = self.label(right, '●  待机', 11, GOLD)
+        self.state_label.pack(anchor='e')
+        self.label(right, f'v{APP_VERSION}   /   MIT', 10, MUTED).pack(anchor='e', pady=(7, 0))
+
+    def _footer(self):
+        outer = tk.Frame(self.root, bg=BG)
+        outer.pack(side='bottom', fill='x')
+        tk.Frame(outer, bg=LINE, height=1).pack(fill='x')
+        inner = tk.Frame(outer, bg=BG)
+        inner.pack(fill='x', padx=28, pady=16)
+        buttons = tk.Frame(inner, bg=BG)
+        buttons.pack(side='right', padx=(20, 0))
+        self.start_button = self.button(buttons, '开始循环   F8', self.h.toggle, primary=True)
+        self.start_button.pack(side='left', padx=(0, 10))
+        self.stop_button = self.button(buttons, '停止   F9', self.h.stop, danger=True)
+        self.stop_button.pack(side='left')
+        message = tk.Frame(inner, bg=BG)
+        message.pack(side='left', fill='both', expand=True)
+        self.label(message, '游戏保持前台，运行期间保持鼠标空闲。', 10, MUTED).pack(anchor='w')
+        self.status_label = self.label(message, size=10, wraplength=620, justify='left')
+        self.status_label.configure(textvariable=self.h.status)
+        self.status_label.pack(anchor='w', pady=(6, 0))
+
+    def _dashboard(self):
+        top = tk.Frame(self.dashboard, bg=BG)
+        top.pack(fill='x', pady=(6, 18))
+        self.phase_title = self.label(top, '准备开始新的循环', 20, bold=True)
+        self.phase_title.pack(side='left')
+        self.mode_label = self.label(top, 'FREE 保护已开启', 10, GREEN)
+        self.mode_label.pack(side='right', anchor='s', pady=5)
+        track = tk.Frame(self.dashboard, bg=BG)
+        track.pack(fill='x', pady=(0, 18))
+        self.steps = {}
+        for index, (key, title, subtitle) in enumerate([
+                ('refresh', '刷新商店', 'D 键 / 免费标记'), ('search', '检索目标', '匹配已启用的姓名'),
+                ('buy', '双击买入', '逐张处理目标卡片'), ('sell', '选中卖出', '固定位置 / X 键'),
+                ('collect', '拖拽收取', '金币拖到指定干员')]):
+            track.columnconfigure(index, weight=1, uniform='stages')
+            cell = self.panel(track)
+            cell.grid(row=0, column=index, sticky='nsew', padx=(0 if index == 0 else 6, 0))
+            number = tk.Label(cell, text=f'{index+1:02}', bg=PANEL, fg=MUTED, font=(NUMBER, 11))
+            number.pack(anchor='w', padx=14, pady=(12, 7))
+            title_label = self.label(cell, title, 12, bold=True)
+            title_label.pack(anchor='w', padx=14)
+            self.label(cell, subtitle, 9, MUTED).pack(anchor='w', padx=14, pady=(5, 14))
+            self.steps[key] = (cell, number, title_label)
+        stats = tk.Frame(self.dashboard, bg=BG)
+        stats.pack(fill='x', pady=(0, 18))
+        self.stat_labels = {}
+        for index, (key, title, unit) in enumerate([
+                ('cycles', '已完成轮次', '轮'), ('refreshes', '累计刷新', '次'),
+                ('coins', '收取金币图标', '处'), ('balance', '当前金币余额', '金币')]):
+            stats.columnconfigure(index, weight=1, uniform='stats')
+            card = self.panel(stats)
+            card.grid(row=0, column=index, sticky='nsew', padx=(0 if index == 0 else 10, 0))
+            self.label(card, title, 10, MUTED).pack(anchor='w', padx=18, pady=(13, 2))
+            row = tk.Frame(card, bg=PANEL)
+            row.pack(fill='x', padx=18)
+            value = tk.Label(row, text='—' if key == 'balance' else '0', font=(NUMBER, 29),
+                             bg=PANEL, fg=GOLD if key == 'balance' else TEXT)
+            value.pack(side='left')
+            self.label(row, unit, 9, MUTED).pack(side='left', anchor='s', padx=(7, 0), pady=8)
+            self.stat_labels[key] = value
+            if key == 'balance':
+                self.balance_delta = self.label(card, '本次变化 —', 9, MUTED)
+                self.balance_delta.pack(anchor='w', padx=18, pady=(0, 12))
+            else:
+                self.label(card, '本次运行', 9, MUTED).pack(anchor='w', padx=18, pady=(0, 12))
+        lower = tk.Frame(self.dashboard, bg=BG)
+        lower.pack(fill='both', expand=True)
+        lower.columnconfigure(0, weight=3)
+        lower.columnconfigure(1, weight=2)
+        lower.rowconfigure(0, weight=1)
+        log_panel = self.panel(lower)
+        log_panel.grid(row=0, column=0, sticky='nsew', padx=(0, 14))
+        self.label(log_panel, '运行记录', 12, bold=True).pack(anchor='w', padx=18, pady=(14, 8))
+        self.log = tk.Text(log_panel, bg=DEEP, fg=TEXT, font=(FONT, 10), relief='flat',
+                           highlightthickness=0, padx=12, pady=10, wrap='word', height=6,
+                           spacing1=3, spacing3=5, state='disabled')
+        self.log.pack(fill='both', expand=True, padx=12, pady=(0, 12))
+        self.log.tag_configure('time', foreground=MUTED)
+        self.log.tag_configure('notice', foreground=GOLD)
+        summary = self.panel(lower)
+        summary.grid(row=0, column=1, sticky='nsew')
+        row = tk.Frame(summary, bg=PANEL)
+        row.pack(fill='x', padx=18, pady=(14, 10))
+        self.label(row, '本轮检索名单', 12, bold=True).pack(side='left')
+        self.manage_button = self.button(row, '管理目标', lambda: self.notebook.select(self.targets_page))
+        self.manage_button.configure(font=(FONT, 9), pady=4, padx=10)
+        self.manage_button.pack(side='right')
+        self.target_summary = self.label(summary, size=13, wraplength=330, justify='left', color=GOLD)
+        self.target_summary.pack(anchor='w', padx=18, pady=(0, 12))
+        self.label(summary, '同店多个目标会逐张买卖，处理完再刷新。', 10, MUTED,
+                   wraplength=330, justify='left').pack(anchor='w', padx=18, pady=(0, 12))
+        self.balance_seen = self.label(summary, '余额尚未读取', 9, MUTED)
+        self.balance_seen.pack(anchor='w', padx=18, pady=(0, 8))
+        self.button(summary, '只读一次金币余额', self.h.start_balance_task, edit=True).pack(anchor='w', padx=18, pady=(0, 16))
+
+    def _targets(self):
+        self.label(self.targets_page, '选择要自动买卖的干员', 20, bold=True).pack(anchor='w', pady=(7, 7))
+        self.label(self.targets_page, '不限定干员名单。填写名称并框选姓名，点击启用列可同时勾选多个目标。',
+                   10, MUTED).pack(anchor='w', pady=(0, 18))
+        controls = tk.Frame(self.targets_page, bg=BG)
+        controls.pack(fill='x', pady=(0, 14))
+        entry = tk.Entry(controls, textvariable=self.h.new_target_name, bg=DEEP, fg=TEXT,
+                         insertbackground=GOLD, relief='flat', font=(FONT, 11),
+                         disabledbackground=DEEP, disabledforeground=MUTED,
+                         highlightthickness=1, highlightbackground=LINE, highlightcolor=GOLD, width=18)
+        entry.pack(side='left', ipady=10, padx=(0, 10))
+        entry.bind('<Return>', lambda _event: self.h.add_operator())
+        self.edit_controls.append(entry)
+        self.button(controls, '添加并框选', self.h.add_operator, primary=True, edit=True).pack(side='left', padx=(0, 10))
+        self.button(controls, '重新框选', self.h.replace_operator, edit=True).pack(side='left', padx=(0, 10))
+        self.button(controls, '移出列表', self.h.remove_operator, danger=True, edit=True).pack(side='left')
+        content = tk.Frame(self.targets_page, bg=BG)
+        content.pack(fill='both', expand=True)
+        preview = self.panel(content)
+        preview.pack(side='right', fill='y', padx=(16, 0))
+        preview.configure(width=270)
+        preview.pack_propagate(False)
+        self.label(preview, '姓名模板', 12, bold=True).pack(anchor='w', padx=18, pady=18)
+        self.preview_name = self.label(preview, '选择一条记录', 13, GOLD)
+        self.preview_name.pack(anchor='w', padx=18, pady=(0, 12))
+        self.preview_image = self.label(preview, '这里显示框选的姓名图像', 10, MUTED)
+        self.preview_image.pack(anchor='center', padx=18, pady=18)
+        self.label(preview, '只框选卡片底部的姓名。\n避开职业图标、鼠标指针和动画边框。\n\n显示名称用于区分记录；\n识别以姓名图像为准。',
+                   10, MUTED, justify='left', wraplength=225).pack(anchor='w', padx=18, pady=18)
+        table_panel = self.panel(content)
+        table_panel.pack(side='left', fill='both', expand=True)
+        self.table = ttk.Treeview(table_panel, columns=('enabled', 'name', 'state'), show='headings',
+                                  selectmode='browse', style='Targets.Treeview')
+        for key, label, width in [('enabled', '启用', 70), ('name', '目标名称', 230), ('state', '模板状态', 120)]:
+            self.table.heading(key, text=label, anchor='w')
+            self.table.column(key, width=width, minwidth=60, anchor='w', stretch=key == 'name')
+        scroll = ttk.Scrollbar(table_panel, orient='vertical', command=self.table.yview, style='App.Vertical.TScrollbar')
+        scroll.pack(side='right', fill='y')
+        self.table.configure(yscrollcommand=scroll.set)
+        self.table.pack(fill='both', expand=True)
+        self.h.target_table = self.table
+        self.table.bind('<Button-1>', self.h.on_target_click)
+        self.table.bind('<<TreeviewSelect>>', self._preview_target)
+
+    def _settings(self):
+        self.label(self.settings_page, '点位与运行设置', 20, bold=True).pack(anchor='w', pady=(7, 16))
+        columns = tk.Frame(self.settings_page, bg=BG)
+        columns.pack(fill='both', expand=True)
+        columns.columnconfigure(0, weight=1, uniform='settings')
+        columns.columnconfigure(1, weight=1, uniform='settings')
+        left = self.panel(columns)
+        left.grid(row=0, column=0, sticky='nsew', padx=(0, 12))
+        right = self.panel(columns)
+        right.grid(row=0, column=1, sticky='nsew')
+        self.label(left, '识别模板与操作位置', 13, bold=True).pack(anchor='w', padx=18, pady=(16, 12))
+        for name, label in [('free', 'FREE 免费标记'), ('coin', '地面金币模板'), ('money', '右下角金币余额区域')]:
+            row = tk.Frame(left, bg=PANEL)
+            row.pack(fill='x', padx=18, pady=7)
+            self.label(row, label, 10).pack(side='left')
+            self.button(row, '重新框选', lambda n=name: self.h.calibrate(n), edit=True).pack(side='right')
+        for variable, name in [(self.h.sell_position, 'sell'), (self.h.coin_position, 'coin_target')]:
+            row = tk.Frame(left, bg=PANEL)
+            row.pack(fill='x', padx=18, pady=7)
+            text = self.label(row, size=10, wraplength=280, justify='left')
+            text.configure(textvariable=variable)
+            text.pack(side='left')
+            self.button(row, '设置', lambda n=name: self.h.calibrate(n), edit=True).pack(side='right')
+        self.label(left, '点位按游戏客户区比例换算，移动窗口后仍可使用。', 9, MUTED,
+                   wraplength=440, justify='left').pack(anchor='w', padx=18, pady=(10, 18))
+        self.label(right, '运行方式', 13, bold=True).pack(anchor='w', padx=18, pady=(16, 12))
+        for label, variable in [('连续循环', self.h.continuous), ('买入后自动选中并按 X 卖出', self.h.auto_sell),
+                                ('卖出后自动拖拽收金币', self.h.auto_collect)]:
+            control = tk.Checkbutton(right, text=label, variable=variable, bg=PANEL, fg=TEXT,
+                                     activebackground=PANEL, activeforeground=TEXT, selectcolor=DEEP,
+                                     font=(FONT, 10), anchor='w', padx=0, pady=7, highlightthickness=0)
+            control.pack(anchor='w', padx=18)
+            self.edit_controls.append(control)
+        entries = tk.Frame(right, bg=PANEL)
+        entries.pack(fill='x', padx=18, pady=12)
+        for col, (label, variable) in enumerate([('刷新等待 / 秒', self.h.delay), ('识别阈值', self.h.threshold), ('刷新总上限', self.h.limit)]):
+            entries.columnconfigure(col, weight=1)
+            self.label(entries, label, 9, MUTED).grid(row=0, column=col, sticky='w', pady=(0, 7))
+            field = tk.Entry(entries, textvariable=variable, bg=DEEP, fg=TEXT, insertbackground=GOLD,
+                             disabledbackground=DEEP, disabledforeground=MUTED,
+                             relief='flat', font=(FONT, 11), width=10)
+            field.grid(row=1, column=col, sticky='ew', padx=(0, 10), ipady=8)
+            self.edit_controls.append(field)
+        self.label(right, '输入方式', 9, MUTED).pack(anchor='w', padx=18, pady=(0, 6))
+        combo = ttk.Combobox(right, textvariable=self.h.input_choice, state='readonly', style='App.TCombobox',
+                             values=['前台输入（推荐）', '窗口消息（兼容）'], font=(FONT, 10))
+        combo.pack(fill='x', padx=18, pady=(0, 16))
+        # Combobox needs readonly rather than normal when unlocked.
+        self.input_combo = combo
+        self.label(right, '刷新上限在本次运行内累计，完成一轮不会清零。', 9, MUTED,
+                   wraplength=420, justify='left').pack(anchor='w', padx=18, pady=(0, 16))
+        tools = tk.Frame(self.settings_page, bg=BG)
+        tools.pack(fill='x', pady=(16, 0))
+        self.button(tools, '仅测试一次 D 刷新', self.h.test_refresh, edit=True).pack(side='left', padx=(0, 12))
+        self.button(tools, '仅收金币', self.h.start_coin_task, edit=True).pack(side='left', padx=(0, 12))
+        self.label(tools, '点击后 5 秒内切回游戏。', 10, MUTED).pack(side='left')
+
+    def refresh_targets(self, selected=None):
+        self.table.delete(*self.table.get_children())
+        for target in self.h.target_library.targets:
+            self.table.insert('', 'end', iid=target.key,
+                              values=('☑' if target.enabled else '☐', target.name,
+                                      '已记录' if target.template is not None else '需要重新框选'))
+        if selected and self.table.exists(selected):
+            self.table.selection_set(selected)
+        names = [t.name for t in self.h.target_library.enabled()]
+        self.target_summary.configure(text='、'.join(names) if names else '还没有启用目标\n前往“目标干员”页添加姓名模板。')
+        self._preview_target()
+
+    def _paint_navigation(self, _event=None):
+        current = self.notebook.select()
+        for page, button, rule in self.navigation:
+            active = str(page) == current
+            button.configure(fg=GOLD if active else MUTED)
+            rule.configure(bg=GOLD if active else BG)
+
+    def _preview_target(self, _event=None):
+        selected = self.table.selection()
+        if not selected:
+            self.preview_name.configure(text='选择一条记录')
+            self.preview_image.configure(image='', text='这里显示框选的姓名图像')
+            return
+        target = next(t for t in self.h.target_library.targets if t.key == selected[0])
+        self.preview_name.configure(text=target.name)
+        if target.template is None:
+            self.preview_image.configure(image='', text='模板缺失，请点击“重新框选”。')
+            return
+        image = Image.fromarray(target.template).convert('RGB')
+        factor = min(3, 225/image.width, 110/image.height)
+        image = image.resize((round(image.width*factor), round(image.height*factor)), Image.Resampling.LANCZOS)
+        self._preview_image = ImageTk.PhotoImage(image, master=self.root)
+        self.preview_image.configure(image=self._preview_image, text='')
+
+    def append_log(self, text):
+        self.log.configure(state='normal')
+        self.log.insert('end', time.strftime('%H:%M:%S') + '  ', 'time')
+        self.log.insert('end', text + '\n', 'notice' if any(s in text for s in ('失败', '未确认', '暂停')) else '')
+        if int(self.log.index('end-1c').split('.')[0]) > 250:
+            self.log.delete('1.0', '40.0')
+        self.log.see('end')
+        self.log.configure(state='disabled')
+
+    def _tick(self):
+        running = self.h.running.is_set()
+        busy = self.h.busy
+        preview = self.h.preview
+        state = (running, busy, preview)
+        if state != self._last_state:
+            self._last_state = state
+            self.state_label.configure(text='●  界面预览' if preview else '●  运行中' if running else '●  正在停止' if busy else '●  待机',
+                                       fg=GREEN if running else GOLD)
+            self.start_button.configure(text='暂停运行   F8' if running else '开始循环   F8',
+                                         state='disabled' if preview or (busy and not running) else 'normal')
+            self.stop_button.configure(state='disabled' if preview else 'normal')
+            for control in self.edit_controls:
+                control.configure(state='disabled' if busy or preview else 'normal')
+            self.input_combo.configure(state='disabled' if busy or preview else 'readonly')
+        phase = self.h.current_phase
+        labels = {'idle': '准备开始新的循环', 'starting': '准备启动，请切回游戏', 'refresh': '正在刷新商店',
+                  'search': '正在检索目标干员', 'buy': '正在双击买入', 'sell': '正在选中并卖出',
+                  'collect': '正在拖拽收取金币', 'waiting': '本轮完成，准备下一轮'}
+        title = labels.get(phase, '正在运行')
+        if running and self.h.current_target_name and phase in ('buy', 'sell'):
+            title += '：' + self.h.current_target_name
+        self.phase_title.configure(text=title)
+        for key, (cell, number, title_label) in self.steps.items():
+            active = running and phase == key
+            cell.configure(highlightbackground=GOLD if active else LINE)
+            number.configure(fg=GOLD if active else MUTED)
+            title_label.configure(fg=GOLD if active else TEXT)
+        for key in ('cycles', 'refreshes', 'coins'):
+            self.stat_labels[key].configure(text=str(self.h.stats.get(key, 0)))
+        value = getattr(self.h, 'balance', None)
+        initial = getattr(self.h, 'balance_start', None)
+        self.stat_labels['balance'].configure(text=str(value) if value is not None else '—')
+        self.balance_delta.configure(text=f'本次变化 {value-initial:+d}' if value is not None and initial is not None else '本次变化 —')
+        seen = getattr(self.h, 'balance_seen', '')
+        error = getattr(self.h, 'balance_error', '')
+        caption = ('余额更新于 ' + seen) if seen else '余额尚未读取，可单独测试或随运行更新。'
+        if error:
+            caption += '\n当前未识别，请检查余额区域。'
+        self.balance_seen.configure(text=caption)
+        self.root.after(200, self._tick)

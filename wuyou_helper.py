@@ -1,0 +1,1145 @@
+"""Windows PC: continuously refresh, buy Wuyou, sell with X and collect coins."""
+import ctypes
+from ctypes import wintypes
+import logging
+import json
+import sys
+import threading
+import time
+from pathlib import Path
+from app_paths import data_dir, resource_path, APP_NAME, APP_VERSION, init_frozen_runtime
+init_frozen_runtime()
+import tkinter as tk
+from tkinter import messagebox
+from operator_targets import TargetLibrary
+from helper_ui import HelperUI
+from money_reader import MoneyReader, DEFAULT_MONEY_REGION
+
+try:
+    import cv2
+    import numpy as np
+    from PIL import ImageGrab, ImageTk
+except ImportError:
+    tk.Tk().withdraw()
+    messagebox.showerror('缺少依赖', '请先运行 start.cmd，或安装 pillow、numpy、opencv-python。')
+    raise SystemExit(1)
+
+user32 = ctypes.WinDLL('user32', use_last_error=True)
+try:
+    ctypes.windll.shcore.SetProcessDpiAwareness(2)
+except Exception:
+    user32.SetProcessDPIAware()
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+user32.FindWindowW.restype = wintypes.HWND
+user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+user32.IsIconic.argtypes = [wintypes.HWND]
+user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+user32.MapVirtualKeyW.argtypes = [wintypes.UINT, wintypes.UINT]
+user32.MapVirtualKeyW.restype = wintypes.UINT
+user32.SendMessageTimeoutW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM,
+                                     wintypes.LPARAM, wintypes.UINT, wintypes.UINT,
+                                     ctypes.POINTER(ctypes.c_size_t)]
+user32.SendMessageTimeoutW.restype = ctypes.c_ssize_t
+user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.PostMessageW.restype = wintypes.BOOL
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [('dx', wintypes.LONG), ('dy', wintypes.LONG),
+                ('mouseData', wintypes.DWORD), ('dwFlags', wintypes.DWORD),
+                ('time', wintypes.DWORD), ('dwExtraInfo', ctypes.c_size_t)]
+
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [('wVk', wintypes.WORD), ('wScan', wintypes.WORD),
+                ('dwFlags', wintypes.DWORD), ('time', wintypes.DWORD),
+                ('dwExtraInfo', ctypes.c_size_t)]
+
+
+class HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [('uMsg', wintypes.DWORD), ('wParamL', wintypes.WORD), ('wParamH', wintypes.WORD)]
+
+
+class INPUTDATA(ctypes.Union):
+    _fields_ = [('mi', MOUSEINPUT), ('ki', KEYBDINPUT), ('hi', HARDWAREINPUT)]
+
+
+class INPUT(ctypes.Structure):
+    _anonymous_ = ('data',)
+    _fields_ = [('type', wintypes.DWORD), ('data', INPUTDATA)]
+
+
+user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
+user32.SendInput.restype = wintypes.UINT
+BASE = data_dir()
+SIZE = (1680, 1004)  # supplied screenshot, excluding Windows title bar
+logger = logging.getLogger('wuyou_helper')
+DEFAULT_SELL_POINT = (1275, 605)
+DEFAULT_COIN_TARGET = (745, 475)
+COIN_REGION = (210, 500, 1230, 625)
+COIN_THRESHOLD = 0.86
+SHOP_REGION = (165, 900, 1438, 1004)
+
+
+def load_settings():
+    try:
+        settings = json.loads((BASE / 'helper_settings.json').read_text(encoding='utf-8'))
+        point = settings.get('sell_point', DEFAULT_SELL_POINT)
+        if not (isinstance(point, (list, tuple)) and len(point) == 2 and
+                all(isinstance(value, int) for value in point) and
+                0 <= point[0] < SIZE[0] and 0 <= point[1] < SIZE[1]):
+            raise ValueError('invalid sell point')
+        settings['sell_point'] = tuple(point)
+        target = settings.get('coin_target', DEFAULT_COIN_TARGET)
+        if not (isinstance(target, (list, tuple)) and len(target) == 2 and
+                all(isinstance(value, int) for value in target) and
+                0 <= target[0] < SIZE[0] and 0 <= target[1] < SIZE[1]):
+            target = DEFAULT_COIN_TARGET
+        settings['coin_target'] = tuple(target)
+        region = settings.get('money_region', DEFAULT_MONEY_REGION)
+        if not (isinstance(region, (list, tuple)) and len(region) == 4 and
+                all(isinstance(v, int) for v in region) and
+                0 <= region[0] < region[2] <= SIZE[0] and 0 <= region[1] < region[3] <= SIZE[1]):
+            region = DEFAULT_MONEY_REGION
+        settings['money_region'] = tuple(region)
+        return settings
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {'sell_point': DEFAULT_SELL_POINT, 'input_method': 'sendinput', 'auto_sell': True,
+                'coin_target': DEFAULT_COIN_TARGET, 'auto_collect': True,
+                'money_region': DEFAULT_MONEY_REGION,
+                'sell_point_confirmed': False, 'coin_target_confirmed': False}
+
+
+def send_input(event):
+    ctypes.set_last_error(0)
+    if user32.SendInput(1, ctypes.byref(event), ctypes.sizeof(INPUT)) != 1:
+        error = ctypes.get_last_error()
+        raise RuntimeError(f'输入发送失败（Windows错误{error}）。若游戏以管理员运行，助手也需要相同权限。')
+
+
+def keyboard_event(key, up=False):
+    # MaaFramework SeizeInput: virtual key AND mapped scan code, flags 0/KEYUP.
+    event = INPUT(type=1)
+    event.ki = KEYBDINPUT(wVk=key, wScan=user32.MapVirtualKeyW(key, 0), dwFlags=0x0002 if up else 0)
+    send_input(event)
+
+
+def mouse_event(flags):
+    event = INPUT(type=0)
+    event.mi = MOUSEINPUT(dwFlags=flags)
+    send_input(event)
+
+
+def absolute_mouse_move(x, y):
+    # MAA SeizeInput uses absolute SendInput moves. Include the virtual desktop
+    # so negative screen coordinates and secondary monitors work as well.
+    left, top, width, height = (user32.GetSystemMetrics(index) for index in (76, 77, 78, 79))
+    if width <= 1 or height <= 1:
+        raise RuntimeError('无法读取桌面尺寸，未拖拽。')
+    if not (left <= x < left + width and top <= y < top + height):
+        raise RuntimeError('拖拽坐标超出桌面范围，已停止。')
+    event = INPUT(type=0)
+    event.mi = MOUSEINPUT(dx=round((x-left)*65535/(width-1)),
+                          dy=round((y-top)*65535/(height-1)),
+                          dwFlags=0x0001 | 0x8000 | 0x4000)
+    send_input(event)
+
+
+def window_message(handle, message, wparam=0, lparam=0, post=False):
+    """MAA-style addressed input; bound synchronous calls so Stop stays usable."""
+    ctypes.set_last_error(0)
+    if post:
+        ok = user32.PostMessageW(handle, message, wparam, lparam)
+    else:
+        result = ctypes.c_size_t()
+        ok = user32.SendMessageTimeoutW(handle, message, wparam, lparam, 0x0002, 200,
+                                       ctypes.byref(result))
+    if not ok:
+        raise RuntimeError(f'窗口消息发送失败（Windows错误{ctypes.get_last_error()}）。'
+                           '请检查游戏是否卡住，或游戏与助手的管理员权限是否一致。')
+
+
+def message_key(handle, key, up=False):
+    scan = user32.MapVirtualKeyW(key, 0)
+    lparam = 1 | (scan << 16)
+    if up:
+        lparam |= (1 << 30) | (1 << 31)
+    window_message(handle, 0x0101 if up else 0x0100, key, lparam)
+
+
+def shop_change(before, after):
+    # Card artwork only: exclude the animated bottom borders and the battle area.
+    region = (175, 770, 1430, 950)
+    return float(np.mean(cv2.absdiff(gray(before.crop(region)), gray(after.crop(region)))))
+
+
+def patch_change(before, after, region):
+    return float(np.mean(cv2.absdiff(gray(before.crop(region)), gray(after.crop(region)))))
+
+
+def game_window():
+    handle = user32.FindWindowW(None, '明日方舟')
+    if not handle:
+        raise RuntimeError('未找到标题为“明日方舟”的游戏窗口。')
+    if user32.IsIconic(handle):
+        raise RuntimeError('游戏已最小化，请恢复窗口。')
+    return handle
+
+
+def geometry(handle):
+    rect = wintypes.RECT()
+    point = wintypes.POINT(0, 0)
+    if not user32.GetClientRect(handle, ctypes.byref(rect)):
+        raise RuntimeError('无法读取游戏窗口尺寸。')
+    if not user32.ClientToScreen(handle, ctypes.byref(point)):
+        raise RuntimeError('无法读取游戏窗口位置。')
+    w, h = rect.right, rect.bottom
+    if w < 600 or h < 400:
+        raise RuntimeError('游戏窗口过小。')
+    if abs(w / h - SIZE[0] / SIZE[1]) > 0.12:
+        raise RuntimeError('游戏宽高比与截图差异过大，请恢复截图中的窗口比例。')
+    return point.x, point.y, w, h
+
+
+def capture(handle):
+    if user32.GetForegroundWindow() != handle:
+        raise RuntimeError('已暂停：游戏不在前台。切回游戏后按 F8 继续。')
+    x, y, w, h = geometry(handle)
+    image = ImageGrab.grab(bbox=(x, y, x + w, y + h), all_screens=True)
+    return image.resize(SIZE)
+
+
+def gray(image):
+    return cv2.cvtColor(np.asarray(image), cv2.COLOR_RGB2GRAY)
+
+
+def find(image, template, region):
+    x1, y1, x2, y2 = region
+    crop = gray(image)[y1:y2, x1:x2]
+    th, tw = template.shape
+    if th > crop.shape[0] or tw > crop.shape[1]:
+        raise RuntimeError('模板太大，请重新框选文字。')
+    score, point = cv2.minMaxLoc(cv2.matchTemplate(crop, template, cv2.TM_CCOEFF_NORMED))[1::2]
+    return score, (x1 + point[0] + tw / 2, y1 + point[1] + th / 2)
+
+
+def find_coin(image, template, region=COIN_REGION):
+    x1, y1, x2, y2 = region
+    crop = gray(image)[y1:y2, x1:x2]
+    best = (-1.0, None)
+    for scale in (0.9, 0.95, 1.0, 1.05, 1.1):
+        pattern = cv2.resize(template, None, fx=scale, fy=scale)
+        th, tw = pattern.shape
+        if th > crop.shape[0] or tw > crop.shape[1]:
+            continue
+        _, score, _, point = cv2.minMaxLoc(cv2.matchTemplate(crop, pattern, cv2.TM_CCOEFF_NORMED))
+        if np.isfinite(score) and score > best[0]:
+            best = (score, (x1 + point[0] + tw/2, y1 + point[1] + th/2))
+    return best
+
+
+class Helper:
+    def __init__(self, preview=False):
+        self.root = tk.Tk()
+        self.preview = preview
+        self.root.title(f'{APP_NAME} v{APP_VERSION}' + (' · 界面预览' if preview else ''))
+        icon = resource_path('resources/app.ico')
+        if icon.exists():
+            self.root.iconbitmap(str(icon))
+        self.running = threading.Event()
+        self.busy = False
+        self.active_handle = None
+        self.previous = {}
+        self.templates = {}
+        self.target_library = TargetLibrary(BASE)
+        self.active_targets = []
+        self.new_target_name = tk.StringVar()
+        self.stats = {'cycles': 0, 'refreshes': 0, 'coins': 0}
+        self.current_phase = 'idle'
+        self.current_target_name = ''
+        self.balance_reader = MoneyReader()
+        self.balance = None
+        self.balance_start = None
+        self.balance_seen = ''
+        self.balance_error = ''
+        self.last_balance_read = 0.0
+        self.status = tk.StringVar(value='选择目标干员，保持商店展开，按 F8 开始。')
+        self.delay = tk.StringVar(value='0.85')
+        self.threshold = tk.StringVar(value='0.93')
+        self.limit = tk.StringVar(value='200')
+        settings = load_settings()
+        self.money_region = settings['money_region']
+        self.input_method = settings.get('input_method', 'sendinput')
+        self.input_choice = tk.StringVar(value=('窗口消息（兼容）' if self.input_method == 'message'
+                                               else '前台输入（推荐）'))
+        self.sell_point = settings['sell_point']
+        existing_profile = (BASE/'helper_settings.json').exists()
+        self.sell_point_confirmed = settings.get('sell_point_confirmed', existing_profile)
+        self.coin_target_confirmed = settings.get('coin_target_confirmed', existing_profile)
+        self.auto_sell = tk.BooleanVar(value=settings.get('auto_sell', True))
+        self.sell_enabled = self.auto_sell.get()
+        self.coin_target = settings['coin_target']
+        self.auto_collect = tk.BooleanVar(value=settings.get('auto_collect', True))
+        self.collect_enabled = self.auto_collect.get()
+        self.continuous = tk.BooleanVar(value=settings.get('continuous', True))
+        self.loop_enabled = self.continuous.get()
+        self.coin_position = tk.StringVar(value=f'金币拖入位置：{self.coin_target[0]}, {self.coin_target[1]}' +
+                                         ('' if self.coin_target_confirmed else '（待设置）'))
+        self.sell_position = tk.StringVar(value=f'固定卖出位置：{self.sell_point[0]}, {self.sell_point[1]}' +
+                                         ('' if self.sell_point_confirmed else '（待设置）'))
+        for name in ('wuyou', 'free', 'coin'):
+            path = BASE / (name + '.png')
+            if name in ('free', 'coin') and not path.exists():
+                path = resource_path(f'resources/{name}_default.png')
+            if path.exists():
+                self.templates[name] = cv2.imdecode(np.fromfile(path, dtype=np.uint8), 0)
+        self.ui = HelperUI(self)
+        if preview:
+            self.status.set('当前为只读界面预览，正式版制作中；不会操作游戏或修改配置。')
+        if self.target_library.load_error:
+            self.status.set(self.target_library.load_error + '；请重新添加目标。')
+        logger.info('助手启动：多目标自动循环，目录=%s，目标=%s，卖出位置=%s，金币目标=%s preview=%s',
+                    BASE, [t.name for t in self.target_library.enabled()], self.sell_point, self.coin_target, preview)
+        self.root.protocol('WM_DELETE_WINDOW', self.close)
+        if not preview:
+            self.root.after(80, self.hotkeys)
+
+    def say(self, text):
+        logger.info(text)
+        def update():
+            self.status.set(text)
+            if getattr(self, 'ui', None):
+                self.ui.append_log(text)
+        self.root.after(0, update)
+
+    def save_settings(self):
+        settings = {'sell_point': self.sell_point, 'input_method': self.input_method,
+                    'auto_sell': self.auto_sell.get(), 'coin_target': self.coin_target,
+                    'auto_collect': self.auto_collect.get(), 'continuous': self.continuous.get(),
+                    'money_region': self.money_region, 'sell_point_confirmed': self.sell_point_confirmed,
+                    'coin_target_confirmed': self.coin_target_confirmed}
+        path = BASE / 'helper_settings.json'
+        temporary = path.with_suffix('.tmp')
+        temporary.write_text(json.dumps(settings, indent=2), encoding='utf-8')
+        temporary.replace(path)
+        self.target_library.save()
+
+    def can_configure(self):
+        if self.preview:
+            self.status.set('界面预览不会操作游戏或修改配置。')
+            return False
+        if self.busy:
+            self.status.set('请先停止，等待当前操作结束后再修改目标。')
+            return False
+        return True
+
+    def add_operator(self):
+        if not self.can_configure():
+            return
+        name = self.new_target_name.get().strip()
+        if not name or len(name) > 40:
+            self.status.set('先填写一个目标名称，用来区分框选的姓名模板。')
+            return
+        if any(t.name == name for t in self.target_library.targets):
+            self.status.set('目标名称已存在。选中对应行，点击“重新框选”。')
+            return
+        self.calibrate('operator', {'key': None, 'name': name})
+
+    def replace_operator(self):
+        if not self.can_configure():
+            return
+        selected = self.target_table.selection()
+        if not selected:
+            self.status.set('先在目标列表中选中要重新框选的那一行。')
+            return
+        target = next(t for t in self.target_library.targets if t.key == selected[0])
+        self.calibrate('operator', {'key': target.key, 'name': target.name})
+
+    def remove_operator(self):
+        if not self.can_configure():
+            return
+        selected = self.target_table.selection()
+        if not selected:
+            self.status.set('先选中要移出目标列表的那一行。')
+            return
+        self.target_library.remove(selected[0])
+        self.ui.refresh_targets()
+        self.say('目标已移出列表，原模板图像仍保留在程序目录。')
+
+    def on_target_click(self, event):
+        if self.target_table.identify_column(event.x) != '#1':
+            return
+        key = self.target_table.identify_row(event.y)
+        if not key:
+            return
+        if not self.can_configure():
+            return 'break'
+        target = next(t for t in self.target_library.targets if t.key == key)
+        target.enabled = not target.enabled
+        self.target_library.save()
+        self.ui.refresh_targets(selected=key)
+        return 'break'
+
+    def find_operator(self, image, threshold):
+        matches = []
+        for target in self.active_targets:
+            score, point = find(image, target.template, SHOP_REGION)
+            logger.info('目标识别：name=%s score=%.4f point=%s', target.name, score, point)
+            matches.append((target, score, point))
+        if not matches:
+            raise RuntimeError('未选择目标干员，已停止。')
+        qualified = [match for match in matches if match[1] >= threshold]
+        return min(qualified, key=lambda match: match[2][0]) if qualified else max(matches, key=lambda match: match[1])
+
+    def stop(self):
+        self.running.clear()
+        logger.info('已停止。')
+        self.status.set('已停止。')
+
+    def close(self):
+        if getattr(self, '_closing', False):
+            return
+        self._closing = True
+        self.running.clear()
+        def finish():
+            if self.busy:
+                self.status.set('正在结束当前动作并释放输入，请稍候。')
+                self.root.after(40, finish)
+            else:
+                self.root.destroy()
+        finish()
+
+    def hotkeys(self):
+        if self.running.is_set() and self.active_handle is not None:
+            if user32.GetForegroundWindow() != self.active_handle or user32.IsIconic(self.active_handle):
+                self.stop()
+                self.status.set('已暂停：游戏不在前台。切回游戏后按 F8 继续。')
+        for key, callback in ((0x77, self.toggle), (0x78, self.stop)):
+            down = bool(user32.GetAsyncKeyState(key) & 0x8000)
+            if down and not self.previous.get(key, False):
+                callback()
+            self.previous[key] = down
+        self.root.after(60, self.hotkeys)
+
+    def calibrate(self, name, target=None):
+        if self.preview:
+            self.status.set('界面预览不会截图或操作游戏。')
+            return
+        if self.busy:
+            self.status.set('请先停止，等待当前操作结束。')
+            return
+        self.root.withdraw()
+        # Give the user time to bring the unobstructed game to the foreground.
+        self.root.after(1800, lambda: self.select(name, target))
+
+    def select(self, name, target=None):
+        try:
+            shot = capture(game_window())
+        except Exception as error:
+            self.root.deiconify()
+            messagebox.showerror('截图失败', str(error))
+            return
+        top = tk.Toplevel(self.root)
+        titles = {'sell': '点击固定卖出位置', 'coin_target': '点击金币要拖入的干员身体中心',
+                  'coin': '框选地面金币本体', 'wuyou': '框选乌有姓名', 'free': '框选FREE文字',
+                  'operator': '框选干员姓名：' + (target['name'] if target else ''),
+                  'money': '框选右下角金币余额数字，不包含图标'}
+        top.title('在静态截图上' + titles[name] + '；Esc取消')
+        scale = min(1.0, (top.winfo_screenwidth() - 80) / SIZE[0], (top.winfo_screenheight() - 140) / SIZE[1])
+        width, height = int(SIZE[0] * scale), int(SIZE[1] * scale)
+        canvas = tk.Canvas(top, width=width, height=height, cursor='crosshair', highlightthickness=0)
+        canvas.pack()
+        preview = ImageTk.PhotoImage(shot.resize((width, height)))
+        canvas.create_image(0, 0, image=preview, anchor='nw')
+        canvas.image = preview
+        start = []
+        rectangle = []
+
+        def cancel(event=None):
+            top.destroy()
+            self.root.deiconify()
+
+        def press(event):
+            if name in ('sell', 'coin_target'):
+                point = (round(event.x / scale), round(event.y / scale))
+                if not (0 <= point[0] < SIZE[0] and 150 <= point[1] < 730):
+                    messagebox.showerror('重新选择', '请点击商店卡片上方的干员身体中心。', parent=top)
+                    return
+                if name == 'coin_target':
+                    self.coin_target = point
+                    self.coin_target_confirmed = True
+                    self.save_settings()
+                    self.coin_position.set(f'金币拖入干员位置：{point[0]}, {point[1]}')
+                    logger.info('已设置金币拖入位置：%s', point)
+                    cancel()
+                    self.status.set('金币拖入的干员位置已保存。')
+                    return
+                self.sell_point = point
+                self.sell_point_confirmed = True
+                self.save_settings()
+                self.sell_position.set(f'固定卖出位置：{point[0]}, {point[1]}')
+                logger.info('已设置固定卖出位置：%s', point)
+                cancel()
+                self.status.set('固定卖出位置已保存。买入后会先点击此处，再按 X。')
+                return
+            start[:] = [event.x, event.y]
+            if rectangle:
+                canvas.delete(rectangle.pop())
+            rectangle.append(canvas.create_rectangle(event.x, event.y, event.x, event.y, outline='red', width=2))
+
+        def move(event):
+            if start:
+                canvas.coords(rectangle[0], *start, event.x, event.y)
+
+        def release(event):
+            if not start:
+                return
+            x1, x2 = sorted((round(start[0] / scale), round(event.x / scale)))
+            y1, y2 = sorted((round(start[1] / scale), round(event.y / scale)))
+            region = (max(0, x1), max(0, y1), min(SIZE[0], x2), min(SIZE[1], y2))
+            max_width, max_height = (300, 80) if name in ('operator', 'money') else (150, 70)
+            if x2 - x1 < 15 or y2 - y1 < 12 or x2 - x1 > max_width or y2 - y1 > max_height:
+                messagebox.showerror('重新框选', f'请紧贴文字框选，宽15～{max_width}、高12～{max_height}像素。', parent=top)
+                return
+            if name == 'money':
+                self.money_region = region
+                self.save_settings()
+                cancel()
+                self.say('金币余额区域已保存。可在运行面板单独读取一次验证。')
+                return
+            if name == 'operator' and not (SHOP_REGION[0] <= x1 < x2 <= SHOP_REGION[2] and
+                                           SHOP_REGION[1] <= y1 < y2 <= SHOP_REGION[3]):
+                messagebox.showerror('区域不符', '请框选商店卡片底部的干员姓名，不包含头像、职业图标。', parent=top)
+                return
+            if (name == 'wuyou' and y1 < 880) or (name == 'free' and (x1 < 1400 or not 580 < y1 < 700)):
+                messagebox.showerror('区域不符', '请框选商店底部“乌有”姓名，或右侧刷新按钮上方的“FREE”。', parent=top)
+                return
+            if name == 'coin' and not (COIN_REGION[0] <= x1 < x2 <= COIN_REGION[2] and
+                                       COIN_REGION[1] <= y1 < y2 <= COIN_REGION[3]):
+                messagebox.showerror('区域不符', '请框选战场最下方一排空格上的金币本体，避开闪光。', parent=top)
+                return
+            template = gray(shot.crop(region))
+            if float(template.std()) < 12:
+                messagebox.showerror('重新框选', '框选区域缺少文字细节。', parent=top)
+                return
+            if name == 'operator':
+                try:
+                    if target['key']:
+                        saved = self.target_library.replace(target['key'], template)
+                    else:
+                        saved = self.target_library.add(target['name'], template)
+                except (OSError, ValueError) as error:
+                    messagebox.showerror('无法保存目标', str(error), parent=top)
+                    return
+                cancel()
+                self.new_target_name.set('')
+                self.ui.refresh_targets(selected=saved.key)
+                self.say(f'已记录目标“{saved.name}”。可在启用列同时勾选多个干员。')
+                return
+            self.templates[name] = template
+            cv2.imencode('.png', template)[1].tofile(BASE / (name + '.png'))
+            cancel()
+            self.status.set({'wuyou': '乌有姓名', 'free': '免费标记', 'coin': '金币模板'}[name] + '已记录。')
+
+        canvas.bind('<ButtonPress-1>', press)
+        canvas.bind('<B1-Motion>', move)
+        canvas.bind('<ButtonRelease-1>', release)
+        top.bind('<Escape>', cancel)
+        top.protocol('WM_DELETE_WINDOW', cancel)
+        top.lift()
+        top.focus_force()
+
+    def toggle(self):
+        if getattr(self, 'preview', False):
+            self.status.set('预览模式不启动自动操作。')
+            return
+        if self.running.is_set():
+            self.stop()
+            return
+        if self.busy:
+            return
+        if self.templates.get('free') is None:
+            self.status.set('请先在设置页框选 FREE 标记。')
+            return
+        targets = self.target_library.enabled()
+        if not targets:
+            self.status.set('请在“目标干员”页添加姓名模板，并勾选至少一个目标。')
+            return
+        missing = [t.name for t in targets if t.template is None]
+        if missing:
+            self.status.set('以下目标缺少有效模板，请重新框选或停用：' + '、'.join(missing))
+            return
+        self.active_targets = list(targets)
+        try:
+            delay, threshold, limit = float(self.delay.get()), float(self.threshold.get()), int(self.limit.get())
+            if not (0.5 <= delay <= 10 and 0.85 <= threshold <= 0.99 and 1 <= limit <= 10000):
+                raise ValueError()
+        except ValueError:
+            self.status.set('等待秒数0.5～10，阈值0.85～0.99，刷新次数1～10000。')
+            return
+        self.input_method = 'message' if self.input_choice.get().startswith('窗口消息') else 'sendinput'
+        self.sell_enabled = self.auto_sell.get()
+        self.collect_enabled = self.auto_collect.get()
+        self.loop_enabled = self.continuous.get()
+        if self.loop_enabled and not (self.sell_enabled and self.collect_enabled):
+            self.status.set('连续循环需要勾选自动卖出和自动收金币；单步操作请取消“连续循环”。')
+            return
+        if self.sell_enabled and not self.sell_point_confirmed:
+            self.status.set('首次使用请在“点位与设置”中设置固定卖出位置。')
+            return
+        if self.collect_enabled and not self.coin_target_confirmed:
+            self.status.set('首次使用请在“点位与设置”中设置金币拖入的干员位置。')
+            return
+        if self.sell_enabled and self.collect_enabled and self.templates.get('coin') is None:
+            self.status.set('缺少金币模板，请先点⑤框选地面金币。')
+            return
+        self.save_settings()
+        self.busy = True
+        self.running.set()
+        self.status.set('2秒后开始，请切回游戏；F9随时停止。')
+        logger.info('开始自动模式：input=%s delay=%s threshold=%s limit=%s auto_sell=%s sell_point=%s continuous=%s',
+                    self.input_method, delay, threshold, limit, self.sell_enabled, self.sell_point, self.loop_enabled)
+        threading.Thread(target=self.run, args=(delay, threshold, limit), daemon=True).start()
+
+    def test_refresh(self):
+        if getattr(self, 'preview', False):
+            return
+        if self.busy:
+            self.status.set('请先停止，等待当前操作结束。')
+            return
+        if self.templates.get('free') is None:
+            self.status.set('请先框选 FREE 标记，再测试刷新。')
+            return
+        self.busy = True
+        self.input_method = 'message' if self.input_choice.get().startswith('窗口消息') else 'sendinput'
+        self.running.set()
+        self.status.set('5秒后只发送一次 D，请切回游戏；F9随时停止。')
+        threading.Thread(target=self.run_refresh_test, daemon=True).start()
+
+    def run_refresh_test(self):
+        try:
+            if not self.wait(5):
+                return
+            handle = game_window()
+            self.active_handle = handle
+            before = capture(handle)
+            score, _ = find(before, self.templates['free'], (1400, 580, 1680, 700))
+            logger.info('单次D测试：FREE=%.4f，窗口=%s，坐标=%s', score, handle, geometry(handle))
+            if score < 0.93:
+                raise RuntimeError(f'未发送 D：FREE 匹配度{score:.3f}，低于0.93。请重新框选 FREE。')
+            if not self.refresh(handle) or not self.verify_refresh(handle, before, 1.2, save=True, max_attempts=1):
+                return
+            self.say('D测试完成：已确认商店卡面变化，自动暂停，未购买。')
+        except Exception as error:
+            logger.exception('单次D测试失败')
+            self.say(str(error))
+        finally:
+            self.running.clear()
+            self.active_handle = None
+            self.busy = False
+
+    def verify_refresh(self, handle, before, delay, save=False, max_attempts=3, threshold=0.93):
+        # The caller has already sent the first D. Retries share the run's limit.
+        self.refresh_attempts = 1
+        for attempt in range(1, max_attempts + 1):
+            if not self.wait(delay):
+                return False
+            after = capture(handle)
+            change = shop_change(before, after)
+            if change < 8:
+                # Wait for a late response before deciding to resend D.
+                if not self.wait(0.6):
+                    return False
+                after = capture(handle)
+                change = shop_change(before, after)
+            logger.info('D刷新结果：input=%s 尝试=%s/%s 卡面差异=%.3f',
+                        self.input_method, attempt, max_attempts, change)
+            if change >= 8 or attempt == max_attempts:
+                break
+            if not self.running.is_set():
+                return False
+            free_score, _ = find(after, self.templates['free'], (1400, 580, 1680, 700))
+            if free_score < threshold:
+                raise RuntimeError(f'刷新重试前 FREE 匹配度{free_score:.3f}低于{threshold:.2f}，已暂停，未再次发送 D。')
+            self.say(f'商店暂未变化，正在重试 D 刷新（第{attempt+1}/{max_attempts}次）。')
+            self.refresh_attempts += 1
+            if not self.refresh(handle):
+                return False
+        if save or change < 8:
+            folder = BASE / 'diagnostics'
+            folder.mkdir(exist_ok=True)
+            stamp = time.strftime('%Y%m%d_%H%M%S') + '_' + self.input_method
+            before.save(folder / (stamp + '_before.png'))
+            after.save(folder / (stamp + '_after.png'))
+        if change < 8:
+            raise RuntimeError(f'D刷新已尝试{self.refresh_attempts}次，商店仍未确认变化（差异{change:.1f}），自动暂停。'
+                               '详见 helper.log 和 diagnostics。')
+        return True
+
+    def wait(self, seconds):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if not self.running.is_set():
+                return False
+            if self.active_handle is not None:
+                if user32.GetForegroundWindow() != self.active_handle or user32.IsIconic(self.active_handle):
+                    raise RuntimeError('已暂停：游戏不在前台。切回游戏后按 F8 继续。')
+            time.sleep(0.025)
+        return self.running.is_set()
+
+    def click(self, handle, point, count=1):
+        if not self.running.is_set():
+            return False
+        if user32.GetForegroundWindow() != handle:
+            raise RuntimeError('已暂停：游戏不在前台。')
+        x, y, w, h = geometry(handle)
+        cx, cy = round(point[0] * w / SIZE[0]), round(point[1] * h / SIZE[1])
+        if not user32.SetCursorPos(x + cx, y + cy):
+            raise RuntimeError('无法定位鼠标，已暂停。')
+        if not self.running.is_set() or user32.GetForegroundWindow() != handle:
+            return False
+        lparam = (cx & 0xFFFF) | ((cy & 0xFFFF) << 16)
+        message_mode = self.input_method == 'message'
+        if message_mode:
+            # MaaFramework PostMessageWithCursorPos: align the real cursor AND
+            # address the mouse messages to the game's client coordinates.
+            window_message(handle, 0x0006, 1, post=True)  # WM_ACTIVATE / WA_ACTIVE
+            if not self.wait(0.01):
+                return False
+            window_message(handle, 0x0200, 0, lparam, post=True)  # WM_MOUSEMOVE
+        for index in range(count):
+            if not self.running.is_set() or user32.GetForegroundWindow() != handle:
+                return False
+            if message_mode:
+                window_message(handle, 0x0201, 1, lparam, post=True)  # WM_LBUTTONDOWN
+            else:
+                mouse_event(0x0002)
+            try:
+                if not self.wait(0.05):
+                    return False
+            finally:
+                if message_mode:
+                    window_message(handle, 0x0202, 0, lparam, post=True)  # WM_LBUTTONUP
+                else:
+                    mouse_event(0x0004)
+            if index + 1 < count and not self.wait(0.08):
+                return False
+        return True
+
+    def drag(self, handle, start, end, duration=0.65):
+        """MAA-style down -> paced moves -> up, with an unconditional release."""
+        if not self.running.is_set():
+            return False
+        if user32.GetForegroundWindow() != handle:
+            raise RuntimeError('已暂停：游戏不在前台，未拖拽。')
+        if not all(0 <= p[0] < SIZE[0] and 0 <= p[1] < SIZE[1] for p in (start, end)):
+            raise RuntimeError('拖拽坐标超出游戏客户区。')
+        if not 0.15 <= duration <= 5:
+            raise ValueError('拖拽时长必须为0.15～5秒。')
+        original = geometry(handle)
+        x, y, w, h = original
+        message_mode = self.input_method == 'message'
+        last_client = [round(start[0]*w/SIZE[0]), round(start[1]*h/SIZE[1])]
+
+        def move(point, held):
+            if not self.running.is_set():
+                return False
+            if user32.GetForegroundWindow() != handle or user32.IsIconic(handle):
+                raise RuntimeError('已暂停：拖拽中切出游戏。')
+            if geometry(handle) != original:
+                raise RuntimeError('拖拽中游戏窗口位置或尺寸发生变化，已停止。')
+            cx, cy = round(point[0]*w/SIZE[0]), round(point[1]*h/SIZE[1])
+            if message_mode:
+                if not user32.SetCursorPos(x+cx, y+cy):
+                    raise RuntimeError('无法移动鼠标，已停止拖拽。')
+                window_message(handle, 0x0200, 1 if held else 0,
+                               (cx & 0xFFFF) | ((cy & 0xFFFF) << 16), post=True)
+            else:
+                absolute_mouse_move(x+cx, y+cy)
+            last_client[:] = [cx, cy]
+            return True
+
+        if message_mode:
+            window_message(handle, 0x0006, 1, post=True)
+        if not move(start, False) or not self.wait(0.08):
+            return False
+        try:
+            if not self.running.is_set() or user32.GetForegroundWindow() != handle:
+                return False
+            if message_mode:
+                window_message(handle, 0x0201, 1, last_client[0] | (last_client[1] << 16), post=True)
+            else:
+                mouse_event(0x0002)
+            if not self.wait(0.12):
+                return False
+            steps = max(6, round(duration/0.025))
+            started = time.monotonic()
+            for index in range(1, steps+1):
+                progress = index/steps
+                eased = progress*progress*(3-2*progress)
+                point = (start[0] + (end[0]-start[0])*eased,
+                         start[1] + (end[1]-start[1])*eased)
+                if not self.wait(max(0, started+duration*progress-time.monotonic())):
+                    return False
+                if not move(point, True):
+                    return False
+            if not self.wait(0.12):
+                return False
+        finally:
+            # Also release on F9, lost focus, a moved window or an input error.
+            if message_mode:
+                window_message(handle, 0x0202, 0, last_client[0] | (last_client[1] << 16), post=True)
+            else:
+                mouse_event(0x0004)
+        logger.info('金币拖拽已发送：%s -> %s，时长=%.2f input=%s', start, end, duration, self.input_method)
+        return self.running.is_set()
+
+    def start_coin_task(self):
+        if getattr(self, 'preview', False):
+            return
+        if self.busy:
+            self.status.set('请先停止，等待当前操作结束。')
+            return
+        if self.templates.get('coin') is None:
+            self.status.set('请先点⑤框选地面金币。')
+            return
+        self.input_method = 'message' if self.input_choice.get().startswith('窗口消息') else 'sendinput'
+        self.save_settings()
+        self.busy = True
+        self.running.set()
+        self.status.set('5秒后仅收金币，请切回游戏；F9随时停止。')
+        threading.Thread(target=self.run_coin_task, daemon=True).start()
+
+    def run_coin_task(self):
+        self.balance_start = None
+        self.current_phase = 'starting'
+        try:
+            if not self.wait(5):
+                return
+            handle = game_window()
+            self.active_handle = handle
+            count = self.collect_coins(handle)
+            if count is not None:
+                self.say(f'收金币结束：已确认{count}处金币图标消失，自动暂停。')
+        except Exception as error:
+            logger.exception('收金币停止')
+            self.say(str(error))
+        finally:
+            self.running.clear()
+            self.active_handle = None
+            self.busy = False
+            self.current_phase = 'idle'
+
+    def collect_coins(self, handle):
+        self.current_phase = 'collect'
+        template = self.templates.get('coin')
+        if template is None:
+            raise RuntimeError('缺少金币模板，请先点⑤框选地面金币。')
+        count = 0
+        first = None
+        while self.running.is_set():
+            before = capture(handle)
+            self.read_balance(before)
+            if first is None:
+                first = before
+            score, point = find_coin(before, template)
+            logger.info('金币识别：score=%.4f point=%s target=%s', score, point, self.coin_target)
+            if point is None or score < COIN_THRESHOLD:
+                if count:
+                    self.save_coin_diagnostics(first, before)
+                return count
+            if count >= 20:
+                raise RuntimeError('本轮已收取20处金币，达到上限，自动暂停。')
+            if not self.wait(0.15):
+                return None
+            confirm = capture(handle)
+            cx, cy = map(round, point)
+            local = (max(0, cx-40), max(0, cy-40), min(SIZE[0], cx+40), min(SIZE[1], cy+40))
+            again, stable_point = find_coin(confirm, template, local)
+            if again < COIN_THRESHOLD or stable_point is None or max(
+                    abs(point[0]-stable_point[0]), abs(point[1]-stable_point[1])) > 12:
+                raise RuntimeError('金币位置仍在变化，未拖拽，已暂停。')
+            if not self.drag(handle, stable_point, self.coin_target):
+                return None
+            if not self.wait(0.6):
+                return None
+            after = capture(handle)
+            px, py = map(round, stable_point)
+            region = (max(0, px-35), max(0, py-35), min(SIZE[0], px+35), min(SIZE[1], py+35))
+            remaining, _ = find_coin(after, template, region)
+            if remaining >= 0.8:
+                if not self.wait(0.5):
+                    return None
+                after = capture(handle)
+                remaining, _ = find_coin(after, template, region)
+            logger.info('金币拖拽后检查：原位置剩余匹配=%.4f', remaining)
+            self.read_balance(after, force=True)
+            if remaining >= 0.8:
+                self.save_coin_diagnostics(before, after, failed=True)
+                raise RuntimeError('拖拽后金币仍在原位，已暂停，未重复拖拽。请检查④设置的目标干员位置。')
+            count += 1
+            self.say(f'已确认{count}处金币图标消失，继续查找地面金币。')
+        return None
+
+    def save_coin_diagnostics(self, before, after, failed=False):
+        folder = BASE / 'diagnostics'
+        folder.mkdir(exist_ok=True)
+        stamp = (time.strftime('%Y%m%d_%H%M%S') + '_coin' if failed or not self.loop_enabled
+                 else 'latest_coin')
+        before.save(folder / (stamp + '_before.png'))
+        after.save(folder / (stamp + '_after.png'))
+
+    def read_balance(self, image, force=False):
+        # Balance is display-only. An OCR failure must not change game actions.
+        if not hasattr(self, 'balance_reader'):
+            return None
+        now = time.monotonic()
+        if not force and now-self.last_balance_read < 0.8:
+            return None
+        self.last_balance_read = now
+        try:
+            value, confidence = self.balance_reader.read(image, self.money_region)
+            if value is None:
+                self.balance_error = '未识别到完整数字，请重新框选余额区域。'
+                return None
+            self.balance = value
+            if self.balance_start is None:
+                self.balance_start = value
+            self.balance_seen = time.strftime('%H:%M:%S')
+            self.balance_error = ''
+            logger.info('金币余额：value=%s confidence=%.4f delta=%+d', value, confidence, value-self.balance_start)
+            return value
+        except Exception as error:
+            if self.balance_error != str(error):
+                logger.warning('金币余额识别不可用：%s', error)
+            self.balance_error = str(error)
+            return None
+
+    def start_balance_task(self):
+        if getattr(self, 'preview', False):
+            return
+        if self.busy:
+            self.status.set('请先停止，等待当前操作结束。')
+            return
+        self.busy = True
+        self.running.set()
+        self.status.set('2秒后只读取金币余额，请切回游戏。')
+        threading.Thread(target=self.run_balance_task, daemon=True).start()
+
+    def run_balance_task(self):
+        try:
+            if not self.wait(2):
+                return
+            handle = game_window()
+            self.active_handle = handle
+            self.balance_start = None
+            value = self.read_balance(capture(handle), force=True)
+            self.say(f'当前金币余额：{value}。' if value is not None else '余额未读取：' + self.balance_error)
+        except Exception as error:
+            self.say(str(error))
+        finally:
+            self.running.clear()
+            self.active_handle = None
+            self.busy = False
+            self.current_phase = 'idle'
+
+    def press_key(self, handle, key, label):
+        if not self.running.is_set():
+            return False
+        if user32.GetForegroundWindow() != handle:
+            raise RuntimeError('已暂停：游戏不在前台。')
+        message_mode = self.input_method == 'message'
+        if message_mode:
+            # MAA PC defaults to SendMessage keyboard input.
+            window_message(handle, 0x0006, 1)  # WM_ACTIVATE / WA_ACTIVE
+            if not self.wait(0.01):
+                return False
+            message_key(handle, key)
+        else:
+            keyboard_event(key)
+        try:
+            if not self.wait(0.05):
+                return False
+        finally:
+            if message_mode:
+                message_key(handle, key, up=True)
+            else:
+                keyboard_event(key, up=True)
+        logger.info('%s按键已发送并释放：input=%s。', label, self.input_method)
+        return self.running.is_set()
+
+    def refresh(self, handle):
+        return self.press_key(handle, 0x44, 'D')
+
+    def sell_after_purchase(self, handle, before, shop_point, delay, operator_name='目标干员'):
+        if not self.wait(max(0.85, delay)):
+            return False
+        bought = capture(handle)
+        self.read_balance(bought)
+        sx, sy = map(round, shop_point)
+        card_region = (max(0, sx - 65), max(0, sy - 150), min(SIZE[0], sx + 65),
+                       min(SIZE[1], sy + 25))
+        x, y = self.sell_point
+        unit_region = (max(0, x - 28), max(0, y - 25), min(SIZE[0], x + 28), min(SIZE[1], y + 25))
+        card_delta = patch_change(before, bought, card_region)
+        unit_delta = patch_change(before, bought, unit_region)
+        logger.info('买入后检查：卡片变化=%.3f 固定位置变化=%.3f 点位=%s',
+                    card_delta, unit_delta, self.sell_point)
+        if card_delta < 8 or unit_delta < 8:
+            self.save_trade_diagnostics(before, bought, failed=True)
+            raise RuntimeError('购买后未确认卡片及固定位置出现变化，已暂停，未点击卖出位置或按 X。')
+        if not self.click(handle, self.sell_point):
+            return False
+        if not self.wait(0.25):
+            return False
+        if not self.press_key(handle, 0x58, 'X'):
+            return False
+        if not self.wait(0.75):
+            return False
+        sold = capture(handle)
+        self.read_balance(sold, force=True)
+        remaining = patch_change(before, sold, unit_region)
+        sale_delta = patch_change(bought, sold, unit_region)
+        if sale_delta < 8 or remaining >= max(12, unit_delta * 0.7):
+            if not self.wait(0.5):
+                return False
+            sold = capture(handle)
+            remaining = patch_change(before, sold, unit_region)
+            sale_delta = patch_change(bought, sold, unit_region)
+        logger.info('X卖出后检查：位置变化=%.3f 与买入前差异=%.3f', sale_delta, remaining)
+        failed = sale_delta < 8 or remaining >= max(12, unit_delta * 0.7)
+        self.save_trade_diagnostics(before, bought, sold, failed=failed)
+        if failed:
+            self.say('已点击固定位置并按一次 X，但未确认干员离开，自动暂停。请查看 diagnostics 截图。')
+            return False
+        if self.collect_enabled:
+            self.say(f'已确认{operator_name}卖出，准备收取地面金币。')
+        else:
+            self.say(f'已购买{operator_name}，点击固定位置后按 X 卖出；已确认位置恢复，自动暂停。')
+        return True
+
+    def save_trade_diagnostics(self, before, bought, sold=None, failed=False):
+        folder = BASE / 'diagnostics'
+        folder.mkdir(exist_ok=True)
+        stamp = (time.strftime('%Y%m%d_%H%M%S') + '_trade' if failed or not self.loop_enabled
+                 else 'latest_trade')
+        for label, frame in (('before', before), ('bought', bought), ('sold', sold)):
+            if frame is not None:
+                frame.save(folder / (stamp + '_' + label + '.png'))
+
+    def run(self, delay, threshold, limit):
+        refreshes = cycles = collected = 0
+        self.stats = {'cycles': 0, 'refreshes': 0, 'coins': 0}
+        self.balance_start = None
+        self.current_phase = 'starting'
+        try:
+            if not self.wait(2):
+                return
+            handle = game_window()
+            self.active_handle = handle
+            while self.running.is_set():
+                self.current_phase = 'search'
+                image = capture(handle)
+                self.read_balance(image)
+                free_score, _ = find(image, self.templates['free'], (1400, 580, 1680, 700))
+                logger.info('识别：FREE=%.4f，阈值=%.3f', free_score, threshold)
+                if free_score < threshold:
+                    raise RuntimeError(f'已暂停：FREE 匹配度{free_score:.3f}低于{threshold:.2f}，未发送 D。请检查或重新框选 FREE。')
+                target, score, point = self.find_operator(image, threshold)
+                if score >= threshold:
+                    self.current_target_name = target.name
+                    if not self.wait(0.18):
+                        return
+                    confirm = capture(handle)
+                    free_again, _ = find(confirm, self.templates['free'], (1400, 580, 1680, 700))
+                    if free_again < threshold:
+                        raise RuntimeError('已暂停：未识别到 FREE 标记，未点击。')
+                    th, tw = target.template.shape
+                    local = (max(SHOP_REGION[0], round(point[0]-tw/2-8)),
+                             max(SHOP_REGION[1], round(point[1]-th/2-8)),
+                             min(SHOP_REGION[2], round(point[0]+tw/2+8)),
+                             min(SHOP_REGION[3], round(point[1]+th/2+8)))
+                    again, point2 = find(confirm, target.template, local)
+                    if again < threshold or max(abs(point[0] - point2[0]), abs(point[1] - point2[1])) > 8:
+                        raise RuntimeError(f'已暂停：{target.name}卡片仍在变化，未点击。')
+                    self.current_phase = 'buy'
+                    if not self.click(handle, (point2[0], point2[1] - 105), count=2):
+                        return
+                    if not self.sell_enabled:
+                        self.say(f'已双击{target.name}卡片（匹配度{again:.3f}），自动暂停。请确认买入结果。')
+                        return
+                    self.say(f'已双击{target.name}卡片（匹配度{again:.3f}），准备点击固定位置并按 X 卖出。')
+                    self.current_phase = 'sell'
+                    if not self.sell_after_purchase(handle, confirm, point2, delay, operator_name=target.name):
+                        return
+                    if not self.collect_enabled:
+                        return
+                    self.current_phase = 'collect'
+                    count = self.collect_coins(handle)
+                    if count is None:
+                        return
+                    cycles += 1
+                    collected += count
+                    self.stats = {'cycles': cycles, 'refreshes': refreshes, 'coins': collected}
+                    if not self.loop_enabled:
+                        self.say(f'本轮买卖完成，已确认{count}处金币图标消失，自动暂停。')
+                        return
+                    self.say(f'闭环完成{cycles}轮，累计收取{collected}处金币、刷新{refreshes}次；继续下一轮。')
+                    self.current_phase = 'waiting'
+                    if not self.wait(0.5):
+                        return
+                    continue
+                if refreshes >= limit:
+                    self.say(f'达到本轮上限：已刷新{refreshes}次，自动停止。')
+                    return
+                if not self.refresh(handle):
+                    return
+                self.current_phase = 'refresh'
+                self.refresh_attempts = 1
+                try:
+                    verified = self.verify_refresh(handle, image, delay,
+                                                   max_attempts=min(3, limit-refreshes), threshold=threshold)
+                finally:
+                    refreshes += self.refresh_attempts
+                    self.stats = {'cycles': cycles, 'refreshes': refreshes, 'coins': collected}
+                if not verified:
+                    return
+                self.say(f'已确认商店变化，刷新{refreshes}次；继续检索已启用的目标。')
+        except Exception as error:
+            logger.exception('自动模式停止')
+            self.say(str(error))
+        finally:
+            self.running.clear()
+            self.active_handle = None
+            self.busy = False
+            self.current_phase = 'idle'
+            logger.info('本次自动模式结束：闭环=%s轮 刷新=%s次 金币=%s处', cycles, refreshes, collected)
+
+
+if __name__ == '__main__':
+    if '--self-test' in sys.argv:
+        from release_checks import run
+        report = sys.argv[sys.argv.index('--report')+1] if '--report' in sys.argv else None
+        raise SystemExit(run(report))
+    logging.basicConfig(filename=BASE / 'helper.log', level=logging.INFO,
+                        format='%(asctime)s %(levelname)s %(message)s', encoding='utf-8')
+    if '--preview' in sys.argv:
+        Helper(preview=True).root.mainloop()
+        raise SystemExit(0)
+    # Direct launches must follow the same privilege path as start.cmd.
+    from bootstrap import is_administrator, launch_elevated
+    if not is_administrator():
+        logger.warning('当前助手不是管理员，转交启动器申请与游戏一致的权限。')
+        try:
+            launch_elevated()
+        except RuntimeError as error:
+            logger.error(str(error))
+            tk.Tk().withdraw()
+            messagebox.showerror('需要管理员权限', 'Windows 未批准管理员启动。请重新打开 start.cmd，允许系统权限提示。')
+            raise SystemExit(1)
+        raise SystemExit(0)
+    logger.info('管理员权限：YES')
+    Helper().root.mainloop()
